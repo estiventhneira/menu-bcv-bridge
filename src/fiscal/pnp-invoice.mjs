@@ -35,8 +35,10 @@ import {
   CANCEL_COMMAND,
   CMD,
   FINAL_CLOSE,
+  NF_CLOSE_COMMAND,
   PARTIAL_CLOSE,
   REPORT_X,
+  reportVariants,
   commentCommands,
   footerCommands,
   itemCommands,
@@ -155,7 +157,7 @@ function rateField(bp) {
 async function idleClosingNoFiscal(session, maxMs) {
   let st = await session.waitIdle({ maxMs });
   if (st?.docOpen === "nonfiscal") {
-    await session.command({ cmd: CMD.NF_CLOSE, fields: [], kind: "print" });
+    await session.command(NF_CLOSE_COMMAND);
     st = await session.waitIdle({ maxMs });
   }
   return st;
@@ -498,7 +500,7 @@ export async function printNoFiscal(session, lines) {
   for (const c of noFiscalCommands(lines)) {
     const r = await session.command(c);
     if (!isOk(r)) {
-      if (c.cmd !== CMD.NF_CLOSE) await session.command({ cmd: CMD.NF_CLOSE, fields: [], kind: "print" });
+      if (c.cmd !== CMD.NF_CLOSE) await session.command(NF_CLOSE_COMMAND);
       return { ok: false, error: failure(r).reason, message: "La máquina rechazó el documento de prueba." };
     }
   }
@@ -511,7 +513,12 @@ export async function printReportX(session) {
   const st = await idleClosingNoFiscal(session, 15_000);
   if (!st) return { ok: false, error: "no_response", message: MESSAGES.no_response };
   if (!st.ready) return { ok: false, error: st.error ?? "not_ready", message: st.message ?? MESSAGES.document_open };
-  const r = await session.command(REPORT_X);
+  let r;
+  for (const c of reportVariants(REPORT_X)) {
+    r = await session.command(c);
+    // An ERROR reply means it didn't run: the other form is safe to try.
+    if (isOk(r) || !(r && typeof r === "object" && r.error)) break;
+  }
   if (!isOk(r)) return { ok: false, error: failure(r).reason, message: "La máquina rechazó el Reporte X." };
   await session.waitIdle({ maxMs: 60_000, stopOnOpenDocument: false });
   return { ok: true };

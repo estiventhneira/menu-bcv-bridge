@@ -67,7 +67,9 @@ export function assertAllowed(cmd, fields, allow = {}) {
     case CMD.TEXT:
     case CMD.NF_OPEN:
     case CMD.NF_TEXT:
+      return;
     case CMD.NF_CLOSE:
+      if (f0 !== "E") throw new PnpForbiddenCommandError(cmd, "cierre sin calificador");
       return;
     case CMD.ITEM:
       if (fields[4] !== "M") throw new PnpForbiddenCommandError(cmd, "solo ítems que suman");
@@ -233,8 +235,22 @@ export const CANCEL_COMMAND = Object.freeze({ cmd: 0x44, fields: [EMPTY, "0", "C
 export const PARTIAL_CLOSE = Object.freeze({ cmd: 0x45, fields: ["A"], kind: "print" });
 /** 0x45 'E' — close: totals, fiscal logo, cut. */
 export const FINAL_CLOSE = Object.freeze({ cmd: 0x45, fields: ["E"], kind: "print" });
-export const REPORT_X = Object.freeze({ cmd: 0x39, fields: ["X"], kind: "print" });
-export const REPORT_Z = Object.freeze({ cmd: 0x39, fields: ["Z"], kind: "print" });
+/** 0x39 — field 2 'S' would skip printing the X; it goes empty. Sushi
+ *  Koi's RIGAZSA refuses a command missing a documented field (0x4A,
+ *  2026-12-03), so the report sends both; reportVariants() lists the
+ *  one-field form as the fallback after an ERROR (nothing ran). */
+export const REPORT_X = Object.freeze({ cmd: 0x39, fields: ["X", EMPTY], kind: "print" });
+export const REPORT_Z = Object.freeze({ cmd: 0x39, fields: ["Z", EMPTY], kind: "print" });
+
+/** The report command, then its one-field form. */
+export function reportVariants(report) {
+  return [report, { ...report, fields: [report.fields[0]] }];
+}
+
+/** 0x4A — close the documento no fiscal. Field 1 'E' ("print the next
+ *  document's header") is required: without it the RIGAZSA answers
+ *  ERROR 01 and the document stays open (Sushi Koi, 2026-12-03). */
+export const NF_CLOSE_COMMAND = Object.freeze({ cmd: 0x4a, fields: ["E"], kind: "print" });
 
 /** Documento no fiscal: open, lines, close. */
 export function noFiscalCommands(lines) {
@@ -243,6 +259,6 @@ export function noFiscalCommands(lines) {
     const t = fieldText(l, PNP_WIDTHS.noFiscal);
     if (t) out.push({ cmd: 0x49, fields: [t], kind: "print" });
   }
-  out.push({ cmd: 0x4a, fields: [], kind: "print" });
+  out.push(NF_CLOSE_COMMAND);
   return out;
 }

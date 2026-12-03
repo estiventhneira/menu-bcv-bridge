@@ -228,6 +228,8 @@ export function createPnpSimulator(opts = {}) {
         return ok();
       case 0x4a:
         if (!state.nfOpen) return err(33);
+        // The real RIGAZSA refuses the close without its 'E' (ERROR 01).
+        if (f[0] !== "E") return err(1);
         state.nfOpen = false;
         return ok();
       case 0x39:
