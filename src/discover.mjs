@@ -261,27 +261,39 @@ export function parseLpstatOutput(stdout) {
     .map((name) => ({ name: name.slice(0, MAX_STR) }));
 }
 
+/**
+ * The printers installed in this PC's OS. Throws when the list can't be read
+ * (PowerShell timed out, spooler down): callers that decide something from
+ * it (0.9.8: a standby never takes over a USB printer this PC doesn't have)
+ * must tell "none" from "unknown". `lpstat` exits nonzero with no printers
+ * installed, which reads as unknown — harmless, that only keeps a takeover
+ * from happening.
+ */
+export async function readOsPrinters() {
+  if (os.platform() === "win32") {
+    const { stdout } = await runCapture(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+       "-EncodedCommand", WIN_LIST_ENCODED],
+      process.env,
+      SPOOLER_CMD_TIMEOUT,
+      "Get-Printer",
+    );
+    return parseWindowsPrinterJson(stdout);
+  }
+  const { stdout } = await runCapture(
+    "lpstat",
+    ["-e"],
+    { ...process.env, LC_ALL: "C" },
+    SPOOLER_CMD_TIMEOUT,
+    "lpstat -e",
+  );
+  return parseLpstatOutput(stdout);
+}
+
 async function listOsPrinters(log) {
   try {
-    if (os.platform() === "win32") {
-      const { stdout } = await runCapture(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-EncodedCommand", WIN_LIST_ENCODED],
-        process.env,
-        SPOOLER_CMD_TIMEOUT,
-        "Get-Printer",
-      );
-      return parseWindowsPrinterJson(stdout);
-    }
-    const { stdout } = await runCapture(
-      "lpstat",
-      ["-e"],
-      { ...process.env, LC_ALL: "C" },
-      SPOOLER_CMD_TIMEOUT,
-      "lpstat -e",
-    );
-    return parseLpstatOutput(stdout);
+    return await readOsPrinters();
   } catch (e) {
     // "lpstat: No destinations added" exits nonzero — an empty list is a
     // valid answer, never an error worth surfacing beyond the log.

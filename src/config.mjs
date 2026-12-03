@@ -14,6 +14,7 @@
 //        "label":           "bridge@cocina",   // optional
 //        "poll_interval_ms": 30000,            // optional — fixed; default adaptive 5-15 s
 //        "max_attempts":     3,                // optional
+//        "disable_watchdog": false,            // optional (0.9.8, watchdog.mjs)
 //        // LAN print server (0.7.0) — all optional:
 //        "lan_port":         7373,
 //        "disable_lan_server": false,
@@ -142,6 +143,9 @@ export function loadConfig() {
     // Self-update (0.5.0) escape hatches: turn it off entirely, or point a
     // test PC at a fork's releases.
     disableAutoUpdate: raw.disable_auto_update === true,
+    // Watchdog (0.9.8): restarts a bridge that stopped talking to the cloud
+    // or whose main thread froze. Off only for debugging under a debugger.
+    disableWatchdog: raw.disable_watchdog === true,
     updateRepo: typeof raw.update_repo === "string" && raw.update_repo.trim()
       ? raw.update_repo.trim()
       : null,

@@ -62,11 +62,25 @@ const ALLOWED = [
   /^I0X$/,
 ];
 
-/** Throws ForbiddenCommandError unless `command` is on the allowlist. */
-export function assertAllowed(command) {
+/** Reporte Z: closes the fiscal day, written to fiscal memory for good. */
+export const REPORT_Z = "I0Z";
+
+/**
+ * Throws ForbiddenCommandError unless `command` is on the allowlist.
+ *
+ * `opts.reportZ` lets the Reporte Z through, and nothing else. No code under
+ * bridge/src passes it: the bridge has no route that closes the fiscal day.
+ * The one caller is the app's direct connection (the machine on the caja
+ * PC's own port, src/lib/fiscal-printer/direct/report-z.ts), from a button a
+ * person confirmed.
+ * @param {unknown} command
+ * @param {{ reportZ?: boolean }} [opts]
+ */
+export function assertAllowed(command, opts = {}) {
   if (typeof command !== "string") throw new ForbiddenCommandError(command);
   if (READ_COMMANDS.has(command)) return command;
   if (ALLOWED.some((re) => re.test(command))) return command;
+  if (opts.reportZ === true && command === REPORT_Z) return command;
   throw new ForbiddenCommandError(command);
 }
 

@@ -7,7 +7,8 @@
 // printer-spooler.mjs uses for USB printers:
 //
 //   Windows   powershell.exe + inline C# System.IO.Ports.SerialPort
-//             (9600 8E1, DTR/RTS on), raw bytes over stdin/stdout. Needs
+//             (9600 8E1 for HKA, 8N1 for PNP; DTR/RTS on), raw bytes over
+//             stdin/stdout. Needs
 //             the stock usbser driver: the port must show up as COMn
 //             (a Zadig WinUSB swap removes it).
 //   macOS /   sh: open the device, stty on that same descriptor (macOS
@@ -18,13 +19,16 @@
 // link isn't handed out. Its stdout carries ONLY port bytes.
 //
 // FUJUN_FISCAL_SIMULATOR=<RIF>[:<registro>] adds a "SIMULADOR" port backed
-// by hka-simulator.mjs, for trying the whole flow without a machine.
+// by hka-simulator.mjs, for trying the whole flow without a machine;
+// FUJUN_FISCAL_SIMULATOR=pnp:<RIF>[:<registro>] backs it with a simulated
+// NetSoft RIGAZSA (pnp-simulator.mjs) instead.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHkaSimulator } from "./hka-simulator.mjs";
+import { createPnpSimulator } from "./pnp-simulator.mjs";
 
 const PLATFORM = os.platform();
 export const SIMULATOR_PORT = "SIMULADOR";
@@ -33,14 +37,15 @@ const WIN_PIPE_SCRIPT = `
 $ErrorActionPreference = "Stop"
 $name = $env:FUJUN_SERIAL_PORT
 if ([string]::IsNullOrEmpty($name)) { throw "FUJUN_SERIAL_PORT is empty" }
+$parity = $(if ($env:FUJUN_SERIAL_PARITY -eq "none") { 0 } else { 2 })
 Add-Type -TypeDefinition @"
 using System;
 using System.IO;
 using System.IO.Ports;
 using System.Threading;
 public static class FujunSerialPipe {
-  public static int Run(string name) {
-    SerialPort port = new SerialPort(name, 9600, Parity.Even, 8, StopBits.One);
+  public static int Run(string name, int parity) {
+    SerialPort port = new SerialPort(name, 9600, (Parity)parity, 8, StopBits.One);
     port.Handshake = Handshake.None;
     port.ReadTimeout = SerialPort.InfiniteTimeout;
     port.WriteTimeout = 10000;
@@ -80,7 +85,7 @@ public static class FujunSerialPipe {
   }
 }
 "@
-exit [FujunSerialPipe]::Run($name)
+exit [FujunSerialPipe]::Run($name, $parity)
 `;
 
 const WIN_LIST_SCRIPT = `
@@ -97,8 +102,9 @@ ConvertTo-Json -Compress -InputObject $out
 const POSIX_PIPE_SCRIPT = `
 dev="$FUJUN_SERIAL_PORT"
 exec 3<>"$dev" || exit 2
-stty 9600 cs8 parenb -parodd -cstopb raw -echo -ixon -ixoff -crtscts clocal <&3 2>/dev/null \\
-  || stty 9600 cs8 parenb -parodd -cstopb raw -echo -ixon -ixoff clocal <&3 || exit 2
+if [ "$FUJUN_SERIAL_PARITY" = "none" ]; then par="-parenb"; else par="parenb -parodd"; fi
+stty 9600 cs8 $par -cstopb raw -echo -ixon -ixoff -crtscts clocal <&3 2>/dev/null \\
+  || stty 9600 cs8 $par -cstopb raw -echo -ixon -ixoff clocal <&3 || exit 2
 echo READY >&2
 cat <&3 &
 reader=$!
@@ -121,15 +127,25 @@ function simulatorFromEnv() {
   const spec = process.env.FUJUN_FISCAL_SIMULATOR;
   if (!spec) return null;
   if (!simulator) {
-    const [rif, registro] = spec.split(":");
-    simulator = createHkaSimulator({
-      rif: rif || "J000000000",
-      registro: registro || "ZZP0000001",
-      lastFactura: 1,
-      printDelayMs: 300,
-    });
+    const pnp = spec.startsWith("pnp:");
+    const [rif, registro] = (pnp ? spec.slice(4) : spec).split(":");
+    simulator = pnp
+      ? Object.assign(
+          createPnpSimulator({ rif: rif || "J000000000", registro: registro || "NSA0000001", lastFactura: 1, printDelayMs: 300 }),
+          { protocol: "pnp" },
+        )
+      : Object.assign(
+          createHkaSimulator({ rif: rif || "J000000000", registro: registro || "ZZP0000001", lastFactura: 1, printDelayMs: 300 }),
+          { protocol: "hka" },
+        );
   }
   return simulator;
+}
+
+/** A link that never answers: the simulator asked in the other protocol
+ *  (a real machine of one family stays silent to the other's frames). */
+function silentLink() {
+  return { write() {}, onData() {}, onClose() {}, async close() {} };
 }
 
 /** The simulator, if this process runs with one (tests and dev). */
@@ -176,7 +192,10 @@ function runCapture(cmd, args, env, timeoutMs) {
  */
 export async function listSerialPorts() {
   const out = [];
-  if (simulatorFromEnv()) out.push({ path: SIMULATOR_PORT, name: "Simulador PP9-PLUS (pruebas)", vid: null, pid: null });
+  const sim = simulatorFromEnv();
+  if (sim) {
+    out.push({ path: SIMULATOR_PORT, name: sim.protocol === "pnp" ? "Simulador RIGAZSA (pruebas)" : "Simulador PP9-PLUS (pruebas)", vid: null, pid: null });
+  }
   try {
     if (PLATFORM === "win32") {
       const json = await runCapture(
@@ -220,7 +239,8 @@ export async function listSerialPorts() {
 /**
  * Open the port through the helper. Resolves once the helper says READY.
  * @param {string} port  "COM3", "/dev/cu.usbmodem1101" or SIMULATOR_PORT
- * @param {{ log?: (...a: unknown[]) => void, openTimeoutMs?: number }} [opts]
+ * @param {{ log?: (...a: unknown[]) => void, openTimeoutMs?: number, protocol?: "hka" | "pnp" }} [opts]
+ *   protocol: the line settings (HKA 8E1, PNP 8N1); default HKA
  * @returns {Promise<import("./hka-session.mjs").SerialLink>}
  */
 export function openSerialLink(port, opts = {}) {
@@ -228,6 +248,7 @@ export function openSerialLink(port, opts = {}) {
   const sim = port === SIMULATOR_PORT ? simulatorFromEnv() : null;
   if (port === SIMULATOR_PORT) {
     if (!sim) return Promise.reject(new Error("El simulador no está activo en este bridge"));
+    if ((opts.protocol ?? "hka") !== sim.protocol) return Promise.resolve(silentLink());
     return Promise.resolve(sim.reconnect());
   }
   if (typeof port !== "string" || !port || port.length > 200 || /[\0\r\n]/.test(port)) {
@@ -235,7 +256,7 @@ export function openSerialLink(port, opts = {}) {
   }
 
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, FUJUN_SERIAL_PORT: port };
+    const env = { ...process.env, FUJUN_SERIAL_PORT: port, FUJUN_SERIAL_PARITY: opts.protocol === "pnp" ? "none" : "even" };
     const proc =
       PLATFORM === "win32"
         ? spawn(

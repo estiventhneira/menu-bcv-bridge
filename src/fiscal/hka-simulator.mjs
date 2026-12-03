@@ -29,7 +29,7 @@ import { createFrameReader } from "./hka-reader.mjs";
 import { assertAllowed, widthsForFlag21 } from "./hka-commands.mjs";
 import { isTaxIncluded } from "./hka-parse.mjs";
 
-const PRINTING = /^(?:3|2\d{2}\d+|1\d{2}|7|81.*|I0X)$/;
+const PRINTING = /^(?:3|2\d{2}\d+|1\d{2}|7|81.*|I0X|I0Z)$/;
 const RATE_INDEX = { " ": 0, "!": 1, '"': 2, "#": 3, "$": 4 };
 
 /** A fiscal document (factura or nota de crédito) is open. */
@@ -50,9 +50,13 @@ function divRound(a, b) {
  *   rates?: Array<{ type: number, bp: number }>,
  *   lastFactura?: number, lastNotaCredito?: number, lastNoFiscal?: number, zCounter?: number,
  *   printDelayMs?: number, latencyMs?: number,
- *   taxSemantics?: "excluded" | "included", ncReportsAsFactura?: boolean, ncOpensAsFactura?: boolean }} [opts]
+ *   taxSemantics?: "excluded" | "included", ncReportsAsFactura?: boolean, ncOpensAsFactura?: boolean,
+ *   acceptsReportZ?: boolean }} [opts]
  *   taxSemantics overrides what the S3 tax type means — models the spec's
  *   open question (§3.3: is type 1 "excluded" or "included"?)
+ *   acceptsReportZ: I0Z stops counting as forbidden (the app's direct
+ *   connection sends it; a bridge test leaves this off, so a Z that reached
+ *   the machine still shows in `forbidden`)
  */
 export function createHkaSimulator(opts = {}) {
   const flags = new Array(64).fill(0);
@@ -387,6 +391,15 @@ export function createHkaSimulator(opts = {}) {
       paper.push({ kind: "report_x", number: state.counters.dnf });
       return ack();
     }
+    if (cmd === "I0Z") {
+      if (doc) return nak();
+      // The day closes: Z counter up, the day's counters restart.
+      state.counters.z++;
+      state.counters.facturasToday = 0;
+      state.counters.dailyTotal = 0;
+      paper.push({ kind: "report_z", number: state.counters.z });
+      return ack();
+    }
     return nak(0x5c);
   }
 
@@ -410,7 +423,7 @@ export function createHkaSimulator(opts = {}) {
       crashAfter--;
     }
     try {
-      assertAllowed(cmd);
+      assertAllowed(cmd, { reportZ: opts.acceptsReportZ === true });
     } catch {
       forbidden.push(cmd);
       send(nak(0x5c));

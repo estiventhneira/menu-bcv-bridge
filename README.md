@@ -613,6 +613,61 @@ helper: `schtasks /Delete /F /TN "Fujun Print Bridge ARP"` and delete
 off Windows: the unit tests cover the bridge's rules and the file it writes,
 not the PowerShell helper.
 
+## Watchdog and the startup order (0.9.8)
+
+A crashed bridge comes back on its own (the wrapper restarts it 5 s later). A
+bridge that is alive but mute did not: GIN's sat silent for 10 h on
+2026-11-23 and for 37 min on 2026-11-29, window open, PC online, until someone
+restarted it. 0.9.8 closes the holes found there and restarts what is left:
+
+- **Startup order.** The first drain runs after the heartbeat, poll, reaper
+  and realtime are armed. Up to 0.9.7 `main()` awaited it first, so one ticket
+  that hung at boot left the bridge with nothing running.
+- **Every send is bounded.** `sendOverTcp` had no limit on the close: a
+  printer that accepts the connection but never drains (just powered on,
+  paper out, cover open) held the ticket forever. Now `Timeout closing …`
+  after 10 s (`END_TIMEOUT_MS`), handled like any error after connect.
+- **Every cloud request is bounded** (`cloud-fetch.mjs`): 30 s, then
+  `Sin respuesta de la nube en 30 s`.
+- **Watchdog** (`watchdog.mjs`), two checks that end the process so the
+  wrapper starts a fresh one:
+  - *cloud*: nothing from the cloud answered for 4 min since sign-in (fast
+    errors such as "no DNS" count as answers, so an internet outage never
+    restarts it; it waits up to 2 min more while a ticket or factura prints);
+  - *loop*: a worker thread sees the main thread frozen for 2 min and kills
+    the process.
+  The next start logs `watchdog: el bridge se reinició solo …` with the
+  reason (from `watchdog.json` in the config folder). A PC that slept is not
+  a stall. `"disable_watchdog": true` in config.json turns both off (only for
+  debugging).
+
+## Two PCs with the bridge in one restaurant (0.9.8)
+
+Up to 0.9.7 every bridge printed every wifi/USB-via-bridge printer of its
+restaurant, whoever held the claim, so two PCs raced for every ticket and
+could send two tickets to one printer at once (garbled tickets). Now:
+
+- the bridge that holds a printer prints it; another bridge leaves its cloud
+  jobs alone (`la imprime otro bridge (…); este queda de respaldo`);
+- the standby asks for the printer every minute, and the server hands it
+  over once the holder has gone 3 min without a heartbeat
+  (`el otro bridge dejó de responder — ahora la imprime este`);
+- if the holder is alive but its oldest pending ticket on a printer hasn't
+  moved for 90 s (its path to the printer is broken), the standby prints that
+  oldest ticket (`[respaldo: el otro bridge no avanza]`), then the next one
+  after a fresh sweep still shows no progress by the holder, one at a time,
+  until the holder moves again; a ticket also has to have waited 30 s in the
+  standby's own sweeps, so a holder that just recovered gets new tickets
+  first. Tickets merely queued behind the holder's current one don't count:
+  only the holder finishing the oldest job is progress. Both limits came from
+  the smoke test: without them the standby and a recovering holder sent to
+  the printer at the same time;
+- LAN tickets a tablet hands to a bridge by name still print there.
+
+A restaurant with one bridge sees no change. Printers claimed by a browser
+or by nobody print as before. Don't move a USB-via-bridge printer's PC
+without re-adding it: the standby can only take over printers it can reach.
+
 ## Security note
 
 Since 0.3.0 the bridge authenticates as a **per-device auth account**

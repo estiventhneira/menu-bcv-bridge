@@ -18,7 +18,8 @@
  * (lan-ops.mjs + lan-upload.mjs), and every printed ticket is kept for the
  * day so any tablet can reprint it (lan-archive.mjs).
  *
- * 0.9.0 hosts the restaurant's máquina fiscal (HKA / ACLAS PP9-PLUS) on
+ * 0.9.0 hosts the restaurant's máquina fiscal (HKA / ACLAS PP9-PLUS; 0.9.8
+ * also PNP / NetSoft RIGAZSA, fiscal/fiscal-drivers.mjs) on
  * its COM port: any staff device issues facturas through /lan/v1/fiscal/*
  * with a plan the app server signed (fiscal/fiscal-host.mjs, design
  * docs/plans/2026-10-07-fiscal-bridge-host-design.md).
@@ -45,7 +46,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { loadConfig, parseLanSecrets, stateDir, updateConfigRaw } from "./config.mjs";
 import { runPair } from "./pair.mjs";
-import { startDiscovery, isConnectionError, probe } from "./discover.mjs";
+import { startDiscovery, isConnectionError, probe, readOsPrinters } from "./discover.mjs";
 import { readArpTable } from "./arp.mjs";
 import { createPrinterFollow } from "./printer-follow.mjs";
 import { createArpPins } from "./arp-pin.mjs";
@@ -57,9 +58,19 @@ import { renderCajaReport } from "./caja-report.mjs";
 import { paperDotsForWidth } from "./raster-text.mjs";
 import { JETBRAINS_MONO } from "./fonts/jetbrains-mono.atlas.mjs";
 import { sendOverTcp } from "./printer-tcp.mjs";
+import { createCloudFetch } from "./cloud-fetch.mjs";
+import {
+  CLOUD_CHECK_MS,
+  SUSPEND_GAP_MS,
+  cloudVerdict,
+  startLoopWatchdog,
+  takeMarker,
+  writeMarker,
+} from "./watchdog.mjs";
+import { claimable, createStandbyWatch, heldByOtherBridge, reachableHere } from "./printer-owner.mjs";
 import { sendOverSpooler } from "./printer-spooler.mjs";
 import { DRAIN_SLOW_MS, DRAIN_TICK_MS, drainDue, drainIntervalMs } from "./drain-poll.mjs";
-import { readPendingJobs } from "./pending-poll.mjs";
+import { PENDING_PAGE, readPendingJobs } from "./pending-poll.mjs";
 import { createPrinterChains, startJobs } from "./job-queue.mjs";
 import { createPrinterRests, failedJobUpdate } from "./printer-cooldown.mjs";
 import { buildAllowedOrigins, createLanServer } from "./lan-server.mjs";
@@ -97,6 +108,9 @@ if (argv[0] === "fiscal-probe") {
 await disableQuickEdit({ log });
 
 const cfg = loadConfig();
+// Every Supabase request gets a 30 s deadline, and the watchdog reads when
+// the cloud last answered (0.9.8, cloud-fetch.mjs).
+const cloud = createCloudFetch();
 const supabase = createClient(
   cfg.supabaseUrl,
   cfg.mode === "device" ? cfg.anonKey : cfg.serviceRoleKey,
@@ -108,6 +122,7 @@ const supabase = createClient(
       persistSession: false,
       detectSessionInUrl: false,
     },
+    global: { fetch: cloud.fetch },
   },
 );
 
@@ -231,7 +246,7 @@ if (lanStore) {
           return true;
         });
       },
-      openLink: (port) => openSerialLink(port, { log }),
+      openLink: (port, o) => openSerialLink(port, { log, protocol: o?.protocol }),
       listPorts: listSerialPorts,
       journal: fiscalJournal,
       // Results are signed with the pairing the plan came through, so the
@@ -256,7 +271,18 @@ let lanEndpoints = null;
 // True once the device signed in: cloud claims/acks are only attempted then
 // (an anon update is a silent 0-row no-op, indistinguishable from "lost").
 let cloudReady = cfg.mode !== "device";
+// When it became ready (performance.now()), for the cloud watchdog.
+let cloudReadyAt = cloudReady ? performance.now() : null;
 const lanRetryTimers = new Map(); // job_key -> timeout
+// Restart reasons for the next start (0.9.8, watchdog.mjs).
+const WATCHDOG_FILE = path.join(STATE_DIR, "watchdog.json");
+// A second bridge in the same restaurant stands by (0.9.8, printer-owner.mjs).
+const standby = createStandbyWatch();
+// Printers installed in this PC's OS (names), null = not read or unreadable.
+// Only USB-via-bridge ownership decisions use it.
+let localOsPrinters = null;
+let osPrintersReadAt = null;
+const OS_PRINTERS_MAX_AGE_MS = 10 * 60_000;
 
 function log(...args) {
   console.log(`[${new Date().toISOString()}]`, ...args);
@@ -371,8 +397,9 @@ async function claimPrinters() {
   // that echo into a self-sustaining write loop (0.4.2 field incident: the
   // console "went crazy" while printers were being added). Claiming only
   // not-mine rows makes the steady state write nothing, so the echo dies.
+  if (cfg.mode === "device") await refreshOsPrinters();
   const ids = Array.from(printers.entries())
-    .filter(([, p]) => p.claimed_by !== DEVICE_ID)
+    .filter(([, p]) => (cfg.mode === "device" ? claimable(p, DEVICE_ID, localOsPrinters) : p.claimed_by !== DEVICE_ID))
     .map(([id]) => id);
   if (ids.length === 0) return;
   if (cfg.mode === "device") {
@@ -384,10 +411,18 @@ async function claimPrinters() {
       p_version: VERSION,
     });
     if (error) log("ERROR claiming printers:", error.message);
-    for (const id of data ?? []) {
+    const taken = new Set(data ?? []);
+    for (const id of taken) {
       const p = printers.get(id);
-      if (p) p.claimed_by = DEVICE_ID;
+      if (!p) continue;
+      if (heldByOtherBridge(p.claimed_by, DEVICE_ID)) log(`${p.name}: el otro bridge dejó de responder — ahora la imprime este`);
+      p.claimed_by = DEVICE_ID;
+      standby.forget(id);
     }
+    // The rest stay with whoever holds them. Read who: a printer another
+    // bridge claimed a moment ago must not look free here (printer-owner.mjs).
+    const rest = ids.filter((id) => !taken.has(id));
+    if (!error && rest.length > 0) await refreshOwners(rest);
     return;
   }
   const { data } = await supabase
@@ -403,6 +438,59 @@ async function claimPrinters() {
   for (const row of data ?? []) {
     const p = printers.get(row.id);
     if (p) p.claimed_by = DEVICE_ID;
+  }
+}
+
+/** Re-read who holds these printers (claims change without a config event). */
+async function refreshOwners(ids) {
+  const { data, error } = await supabase
+    .from("printers")
+    .select("id, claimed_by_device_id")
+    .in("id", ids);
+  if (error) {
+    log("ERROR reading printer owners:", error.message);
+    return;
+  }
+  for (const row of data ?? []) {
+    const p = printers.get(row.id);
+    if (!p) continue;
+    const owner = row.claimed_by_device_id ?? null;
+    if (owner === p.claimed_by) continue;
+    if (heldByOtherBridge(owner, DEVICE_ID)) {
+      log(`${p.name}: la imprime otro bridge (${owner.slice(7, 15)}); este queda de respaldo y la toma si ese deja de responder`);
+    }
+    p.claimed_by = owner;
+  }
+}
+
+/**
+ * Standby duty (0.9.8): while another bridge holds one of our printers, ask
+ * for it every minute. The server hands it over once that bridge has gone
+ * 3 min without a heartbeat (bridge_claim_printers). A bridge that holds all
+ * its printers makes no request here; reloadPrinters (5 min) still notices a
+ * printer another bridge took while this one was unreachable.
+ */
+async function syncOwnership() {
+  if (cfg.mode !== "device") return;
+  if (![...printers.values()].some((p) => heldByOtherBridge(p.claimed_by, DEVICE_ID))) return;
+  await refreshOsPrinters();
+  if (![...printers.values()].some((p) => heldByOtherBridge(p.claimed_by, DEVICE_ID) && claimable(p, DEVICE_ID, localOsPrinters))) return;
+  await claimPrinters();
+}
+
+/** Read this PC's OS printers when a USB-via-bridge printer needs the answer
+ *  (at most every 10 min). A failed read leaves the last good list. */
+async function refreshOsPrinters() {
+  if (![...printers.values()].some((p) => p.transport === "usb_bridge")) return;
+  if (osPrintersReadAt !== null && performance.now() - osPrintersReadAt < OS_PRINTERS_MAX_AGE_MS) return;
+  try {
+    const list = await readOsPrinters();
+    localOsPrinters = new Set(list.map((x) => x.name));
+    osPrintersReadAt = performance.now();
+  } catch (e) {
+    log(`impresoras del sistema: no se pudieron leer (${e.message})`);
+    // Try again in 2 min, not on every claim.
+    osPrintersReadAt = performance.now() - OS_PRINTERS_MAX_AGE_MS + 2 * 60_000;
   }
 }
 
@@ -443,6 +531,17 @@ async function processJob(job) {
   }
   const printer = printers.get(job.printer_id);
   if (!printer) return; // not our printer
+  // Another bridge holds this printer: its cloud jobs are that bridge's,
+  // unless it stopped making progress on them (printer-owner.mjs). A LAN
+  // ticket was handed to this bridge by name and prints as before.
+  if (
+    !job.lan &&
+    cfg.mode === "device" &&
+    heldByOtherBridge(printer.claimed_by, DEVICE_ID) &&
+    !(reachableHere(printer, localOsPrinters) && standby.mayRescue(printer.id, job.id, performance.now()))
+  ) {
+    return;
+  }
   // Left pending: the drain after the rest picks it up. Offline LAN tickets
   // exist only in the journal, so they keep their own retry timer instead.
   if (job.lan?.source !== "offline" && rests.isResting(printer.id, performance.now())) return;
@@ -596,11 +695,16 @@ async function runJob(job, printer) {
   // A cloud print_jobs row: from realtime / the poll, or forwarded over the
   // LAN by the tablet that just created it (job.lan set).
   const lan = job.lan ?? null;
+  // Printing a job of a printer another bridge holds (standby rescue).
+  const rescue = !lan && cfg.mode === "device" && heldByOtherBridge(printer.claimed_by, DEVICE_ID);
   let claimed = false;
   let blind = false;
   let claimedOrderId = null;
   // Queued behind the job whose connection just failed: leave it pending.
   if (rests.isResting(printer.id, performance.now())) return "skipped";
+  // A rescue decided before this job's turn in the chain: ask again now, the
+  // holder may have moved meanwhile (printer-owner.mjs).
+  if (rescue && !standby.mayRescue(printer.id, job.id, performance.now())) return "skipped";
   try {
     if (lan && !(await hasCloudSession())) {
       blind = true;
@@ -636,7 +740,8 @@ async function runJob(job, printer) {
       }
     }
 
-    log(`printing job ${job.id} → ${printer.name} (${printer.transport})${lan ? " [red local]" : ""}${blind ? " [sin nube]" : ""}`);
+    log(`printing job ${job.id} → ${printer.name} (${printer.transport})${lan ? " [red local]" : ""}${blind ? " [sin nube]" : ""}${rescue ? " [respaldo: el otro bridge no avanza]" : ""}`);
+    if (rescue) standby.noteHandled(printer.id, job.id);
     const bytes = renderJob(job, printer);
     await sendToPrinter(printer, bytes);
     noteSendSuccess(printer);
@@ -1366,6 +1471,16 @@ async function drainPending() {
     return;
   }
   lastDrainAt = Math.max(lastDrainAt ?? 0, startedAt); // overlapping drains
+  // Standby (printer-owner.mjs): is the bridge holding a printer moving its
+  // queue?
+  if (cfg.mode === "device") {
+    standby.observe({
+      jobs: data ?? [],
+      heldIds: [...printers.values()].filter((p) => heldByOtherBridge(p.claimed_by, DEVICE_ID)).map((p) => p.id),
+      complete: (data ?? []).length < PENDING_PAGE,
+      now: startedAt,
+    });
+  }
   // A pending job realtime never handed us: it is dropping (or lagging on)
   // events, so poll fast for a while. A job seen here a moment before its
   // event lands counts too — conservative, not wrong.
@@ -1418,8 +1533,90 @@ function schedulePrintersRefresh() {
   }, 1_000);
 }
 
+/**
+ * Reset any in_progress jobs that belong to us but predate this process —
+ * they were probably interrupted by a crash/restart. Mark them pending so
+ * we'll retry them. Rows this bridge already printed (journaled, ack still
+ * pending) are left alone: lanAfterSignIn acked them above, and any that
+ * failed to ack are acked — not printed — when the poll sees them. Printers
+ * another bridge holds are left alone too: an in_progress job there is that
+ * bridge's ticket being printed right now (0.9.8).
+ */
+async function resetOwnInProgress() {
+  const ids = [...printers.values()]
+    .filter((p) => !heldByOtherBridge(p.claimed_by, DEVICE_ID))
+    .map((p) => p.id);
+  if (ids.length === 0) return;
+  const journaledUnacked = lanStore?.unackedCloudKeys() ?? [];
+  let resetQuery = supabase
+    .from("print_jobs")
+    .update({ status: "pending", claimed_at: null })
+    .eq("status", "in_progress")
+    .in("printer_id", ids);
+  if (journaledUnacked.length > 0 && journaledUnacked.length <= 100) {
+    resetQuery = resetQuery.not("id", "in", `(${journaledUnacked.join(",")})`);
+  }
+  const { error } = await resetQuery;
+  if (error) log("ERROR resetting interrupted jobs:", error.message);
+}
+
+const OWNERSHIP_SYNC_MS = 60_000;
+
+/**
+ * Cloud check of the watchdog (watchdog.mjs): exit when the cloud hasn't
+ * answered anything for 4 min since sign-in, so the wrapper starts a fresh
+ * process with fresh connections. A check much later than its interval means
+ * the PC slept: the count starts over from the wake.
+ */
+function startCloudWatchdog() {
+  let lastCheckAt = performance.now();
+  let resumedAt = null;
+  let wasSilent = false;
+  setInterval(() => {
+    const now = performance.now();
+    const woke = now - lastCheckAt > SUSPEND_GAP_MS;
+    if (woke) resumedAt = now;
+    lastCheckAt = now;
+    // Back from sleep, or the cloud answers again after 90 s+ of silence: a
+    // standby may have taken our printers meanwhile (printer-owner.mjs).
+    // Re-read them now instead of at the 5-min reload, so two bridges don't
+    // both print in between.
+    const quiet = cloudReady && now - (cloud.state.lastAnswerAt ?? cloudReadyAt ?? now) >= 90_000;
+    if (cloudReady && (woke || (wasSilent && !quiet))) schedulePrintersRefresh();
+    wasSilent = quiet;
+    const verdict = cloudVerdict({
+      now,
+      cloudReady,
+      readyAt: cloudReadyAt,
+      lastAnswerAt: cloud.state.lastAnswerAt,
+      resumedAt,
+      busy: inFlight.size > 0 || !!fiscalHost?.busy(),
+    });
+    if (verdict !== "restart") return;
+    const since = Math.max(cloudReadyAt ?? now, cloud.state.lastAnswerAt ?? -Infinity, resumedAt ?? -Infinity);
+    const silent = Math.round((now - since) / 1000);
+    log(`watchdog: la nube no responde hace ${silent} s (${cloud.state.timeouts} pedido(s) sin respuesta) — reiniciando el bridge`);
+    writeMarker(WATCHDOG_FILE, { check: "cloud", silent_s: silent, timeouts: cloud.state.timeouts });
+    process.exit(1);
+  }, CLOUD_CHECK_MS);
+}
+
 async function main() {
   log(`fujun-bridge v${VERSION} starting (label=${cfg.label}, mode=${cfg.mode}, restaurants=${cfg.restaurantIds.join(", ")})`);
+  // 0.9.8: say why the last run ended when the watchdog ended it, then
+  // watch this one (watchdog.mjs). Both checks start before sign-in; the
+  // cloud one waits for it.
+  const lastRestart = takeMarker(WATCHDOG_FILE);
+  if (lastRestart) {
+    const why = lastRestart.check === "loop" ? "estaba congelado" : "la nube no le respondía";
+    log(`watchdog: el bridge se reinició solo a las ${lastRestart.at} (${why} hace ${lastRestart.silent_s ?? "?"} s)`);
+  }
+  if (cfg.disableWatchdog) {
+    log("watchdog: desactivado por config (disable_watchdog)");
+  } else {
+    startLoopWatchdog({ markerFile: WATCHDOG_FILE, log });
+    startCloudWatchdog();
+  }
   if (arpPins.supported) {
     log(arpPins.available()
       ? "arp-pin: activo — si otro equipo toma la IP de una impresora, el bridge la fija a su MAC en esta PC"
@@ -1446,6 +1643,7 @@ async function main() {
     const userId = await signInDevice();
     DEVICE_ID = `bridge:${userId}`;
     cloudReady = true;
+    cloudReadyAt = performance.now();
     log(`signed in as device ${userId}`);
     // If the session ever dies (refresh failed after a long offline stretch),
     // sign in again — the queries below would otherwise 401 forever. Guarded:
@@ -1482,7 +1680,10 @@ async function main() {
   // Reap first: after a long outage the server fails the comandas that sat
   // 30+ min (migration 359) instead of this drain printing them in a burst.
   await reapStuckJobs();
-  await drainPending();
+  // Jobs this bridge left in_progress when it last stopped go back to the
+  // queue BEFORE the first drain (0.9.8: that drain no longer finishes before
+  // this point, so resetting after it would re-pend tickets it is printing).
+  await resetOwnInProgress();
 
   // One channel per restaurant: postgres_changes filters only support a
   // single eq per subscription, and separate channels keep each sucursal's
@@ -1524,22 +1725,6 @@ async function main() {
       }),
   );
 
-  // Reset any in_progress jobs that belong to us but predate this process —
-  // they were probably interrupted by a crash/restart. Mark them pending so
-  // we'll retry them. Rows this bridge already printed (journaled, ack still
-  // pending) are left alone: lanAfterSignIn acked them above, and any that
-  // failed to ack are acked — not printed — when the poll sees them.
-  const journaledUnacked = lanStore?.unackedCloudKeys() ?? [];
-  let resetQuery = supabase
-    .from("print_jobs")
-    .update({ status: "pending", claimed_at: null })
-    .eq("status", "in_progress")
-    .in("printer_id", Array.from(printers.keys()));
-  if (journaledUnacked.length > 0 && journaledUnacked.length <= 100) {
-    resetQuery = resetQuery.not("id", "in", `(${journaledUnacked.join(",")})`);
-  }
-  await resetQuery;
-
   if (cfg.pollIntervalMs) {
     log(`poll: fixed every ${cfg.pollIntervalMs / 1000}s (poll_interval_ms)`);
     setInterval(() => { void drainPending(); }, cfg.pollIntervalMs);
@@ -1573,6 +1758,16 @@ async function main() {
   scheduleStatusReport();
   setInterval(() => { void reportPrinterStatus(); }, 30 * 60_000);
   setInterval(() => { void reapStuckJobs(); }, REAPER_INTERVAL_MS);
+  // Standby duty: take over a printer whose bridge stopped (printer-owner.mjs).
+  setInterval(() => { void syncOwnership(); }, OWNERSHIP_SYNC_MS);
+
+  // The first drain runs only now, with every timer armed (0.9.8). Up to
+  // 0.9.7 main() awaited it before arming them, so one ticket that hung at
+  // boot left the bridge with no heartbeat, no poll and no realtime: GIN,
+  // 2026-11-29, silent for 37 min after a single claim. Stamped first so the
+  // poll's first tick doesn't sweep again in parallel.
+  lastDrainAt = performance.now();
+  void drainPending();
 
   process.on("SIGINT", async () => {
     log("shutting down…");

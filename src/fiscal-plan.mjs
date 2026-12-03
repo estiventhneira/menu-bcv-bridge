@@ -112,6 +112,9 @@ const strList = (x, maxItems, maxLen) =>
 /** "19/11/2026" — the affected factura's date as the NC header prints it. */
 export const FISCAL_CREDIT_DATE_RE = /^(0[1-9]|[12][0-9]|3[01])\/(0[1-9]|1[0-2])\/(20[0-9]{2})$/;
 
+/** "14:05" — the affected factura's time (0.9.8, PNP machines). */
+export const FISCAL_CREDIT_TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+
 /** 0.9.6 (392): a line's rate on the machine. Absent = "G" (D1). */
 export const FISCAL_ITEM_TAXES = new Set(["G", "E"]);
 /** 0.9.6 (392): the factura plan version that may carry exento lines. */
@@ -153,6 +156,10 @@ export function validateCreditPlan(p) {
   if (!int(c.number, 1, 99_999_999)) return fail("credit.number");
   if (typeof c.date !== "string" || !FISCAL_CREDIT_DATE_RE.test(c.date)) return fail("credit.date");
   if (typeof c.registro !== "string" || !REGISTRO_RE.test(c.registro)) return fail("credit.registro");
+  // 0.9.8: the factura's time for a PNP machine's NC header (optional).
+  if (c.time !== undefined && c.time !== null && (typeof c.time !== "string" || !FISCAL_CREDIT_TIME_RE.test(c.time))) {
+    return fail("credit.time");
+  }
   if (c.job !== undefined && c.job !== null && (typeof c.job !== "string" || !UUID_RE.test(c.job))) return fail("credit.job");
   if (c.reason !== undefined && c.reason !== null && !str(c.reason, 140)) return fail("credit.reason");
   const cu = p.customer;

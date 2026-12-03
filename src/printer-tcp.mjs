@@ -39,14 +39,35 @@ export function writeTimeoutMsFor(byteLength) {
 }
 
 /**
+ * Upper bound on the close (0.9.8). `end()` resolves once the FIN goes out,
+ * and the FIN queues behind every byte the printer has not taken yet: a
+ * module that accepts the connection but never drains (just powered on,
+ * paper out, cover open) kept that callback, the ticket and — at startup —
+ * the whole bridge waiting forever (GIN, 2026-11-29: silent for 37 min after
+ * one claim). Nothing else in a send was unbounded.
+ */
+export const END_TIMEOUT_MS = 10_000;
+
+/**
  * Errors raised before the connection opened carry `notConnected: true`: not
  * one byte reached the printer, so retrying can't duplicate a ticket. After
- * connect, an error (EPIPE, ECONNRESET, the write timeout) may follow a
- * partial ticket and stays unmarked.
+ * connect, an error (EPIPE, ECONNRESET, the write or close timeout) may
+ * follow a partial ticket and stays unmarked.
+ *
+ * `opts` exists for the tests: `endTimeoutMs`, and `createSocket` to stand in
+ * for a printer that never lets the close finish.
+ *
+ * @param {string} host
+ * @param {number} port
+ * @param {Uint8Array} bytes
+ * @param {number} [timeoutMs]
+ * @param {{ endTimeoutMs?: number, createSocket?: () => import("node:net").Socket }} [opts]
+ * @returns {Promise<void>}
  */
-export function sendOverTcp(host, port, bytes, timeoutMs = 10_000) {
+export function sendOverTcp(host, port, bytes, timeoutMs = 10_000, opts = {}) {
+  const endTimeoutMs = opts.endTimeoutMs ?? END_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    const sock = new net.Socket();
+    const sock = opts.createSocket ? opts.createSocket() : new net.Socket();
     let done = false;
     let connected = false;
     let timer = null;
@@ -88,8 +109,17 @@ export function sendOverTcp(host, port, bytes, timeoutMs = 10_000) {
         // accepted them, to the module). Hold the socket open long enough
         // for the module to forward them before it sees FIN.
         clearTimeout(timer);
+        // Called by the grace timer or the printer's own FIN, whichever
+        // comes first — once.
+        let closing = false;
         const finish = () => {
+          if (closing) return;
+          closing = true;
           clearTimeout(timer);
+          timer = setTimeout(
+            () => settle(reject, new Error(`Timeout closing ${host}:${port}`)),
+            endTimeoutMs,
+          );
           sock.end(() => settle(resolve));
         };
         const grace = graceMsFor(bytes.length);

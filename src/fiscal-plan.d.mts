@@ -62,6 +62,9 @@ export interface FiscalCreditTarget {
   date: string;
   /** Registro of the machine that printed the factura (iI*). */
   registro: string;
+  /** 0.9.8: "HH:MM" the factura was printed (local time) — the PNP
+   *  protocol's NC header asks for it; HKA ignores it. */
+  time?: string | null;
   /** The factura's bridge job, when the bridge printed it (releases the order). */
   job?: string | null;
   /** The motivo (also printed in the footer), echoed in the result. */
@@ -125,6 +128,7 @@ export const FISCAL_PLAN_TTL_MS: number;
 export const FISCAL_SKEW_MS: number;
 export const FISCAL_PAYMENT_CODE_RE: RegExp;
 export const FISCAL_CREDIT_DATE_RE: RegExp;
+export const FISCAL_CREDIT_TIME_RE: RegExp;
 export const FISCAL_ITEM_TAXES: Set<string>;
 export const FISCAL_PLAN_V_EXEMPT: 3;
 export function planHasExemptLine(p: { items?: ReadonlyArray<{ tax?: string }> } | null | undefined): boolean;

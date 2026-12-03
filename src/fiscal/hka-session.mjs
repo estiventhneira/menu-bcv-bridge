@@ -163,10 +163,12 @@ export function createHkaSession(link, opts = {}) {
      * A command that changes the machine. Sent ONCE.
      * @param {string} command
      * @param {"entry" | "print"} [kind]
+     * @param {{ reportZ?: boolean }} [allow] see assertAllowed: only the
+     *   app's direct connection passes it, for the Reporte Z
      * @returns {Promise<"ack" | "nak" | "timeout">}
      */
-    async command(command, kind = "entry") {
-      assertAllowed(command);
+    async command(command, kind = "entry", allow = {}) {
+      assertAllowed(command, allow);
       if (READ_COMMANDS.has(command)) throw new Error("hka: las lecturas van por read()");
       return throwIfClosed(await exchange(frameCommand(command), "ack", kind === "print" ? t.print : t.entry));
     },

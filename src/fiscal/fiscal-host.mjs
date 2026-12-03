@@ -16,21 +16,16 @@
 //   * 0.9.6: notas de crédito (creditNote) — the same job machinery, held
 //     per factura instead of per order; a printed NC releases the factura's
 //     job so the order can be invoiced again
+//   * 0.9.8: two protocols (fiscal-drivers.mjs) — HKA (ACLAS PP9-PLUS) and
+//     PNP (NetSoft RIGAZSA). Each machine keeps its `protocol`; a probe of a
+//     new port tries HKA, then PNP, with each one's line settings
 //
 // Plans are trusted here (index.mjs verified them). Results are signed with
 // the injected signer so the app can tell a real machine number from a
 // typed one.
 
-import { createHkaSession } from "./hka-session.mjs";
-import {
-  PP9_PLUS_MODEL,
-  printNoFiscal,
-  printReportX,
-  probeMachine,
-  recoverInvoice,
-  runInvoice,
-} from "./hka-invoice.mjs";
-import { normalizeRif, parseS1 } from "./hka-parse.mjs";
+import { PROTOCOLS, driverFor, protocolOf } from "./fiscal-drivers.mjs";
+import { normalizeRif } from "./hka-parse.mjs";
 
 const IDLE_CLOSE_MS = 60_000;
 const RECOVERY_INTERVAL_MS = 2 * 60_000;
@@ -42,7 +37,8 @@ const REGISTRO_RE = /^[A-Za-z0-9]{3,16}$/;
 
 /**
  * @param {unknown} list raw `fiscal_machines` from config.json
- * @returns {Array<{ restaurant_id: string, port: string, registro: string, rif: string, model: string, connected_at: string | null }>}
+ * @returns {Array<{ restaurant_id: string, port: string, registro: string, rif: string, model: string,
+ *   protocol: "hka" | "pnp", connected_at: string | null }>}
  */
 export function parseFiscalMachines(list) {
   if (!Array.isArray(list)) return [];
@@ -56,6 +52,7 @@ export function parseFiscalMachines(list) {
       registro: m.registro.toUpperCase(),
       rif: typeof m.rif === "string" ? m.rif : "",
       model: typeof m.model === "string" ? m.model : "",
+      protocol: protocolOf(m.protocol),
       connected_at: typeof m.connected_at === "string" ? m.connected_at : null,
     });
   }
@@ -70,7 +67,7 @@ function within(promise, ms) {
  * @param {{
  *   machines: ReturnType<typeof parseFiscalMachines>,
  *   saveMachines: (list: ReturnType<typeof parseFiscalMachines>) => void,
- *   openLink: (port: string) => Promise<import("./hka-session.mjs").SerialLink>,
+ *   openLink: (port: string, opts: { protocol: "hka" | "pnp" }) => Promise<import("./hka-session.mjs").SerialLink>,
  *   listPorts: () => Promise<Array<{ path: string, name: string, vid: string | null, pid: string | null }>>,
  *   journal: ReturnType<typeof import("./fiscal-journal.mjs").createFiscalJournal>,
  *   signResult: (bridgeTokenId: string, payload: object) => string | null,
@@ -79,7 +76,13 @@ function within(promise, ms) {
  *   sessionOptions?: object,
  *   invoiceWaitMs?: number,
  *   idleCloseMs?: number,
+ *   recoveryIntervalMs?: number,
  * }} deps
+ *   journal.flush (optional): awaited after every save a recovery depends on.
+ *   The bridge's journal fsyncs inside save and has none; a journal that
+ *   persists asynchronously (the app's direct connection, IndexedDB) returns
+ *   the pending write, so no command goes out before its record is durable.
+ *   recoveryIntervalMs: 0 = no timer, the caller runs recover() itself.
  */
 export function createFiscalHost(deps) {
   const log = deps.log ?? (() => {});
@@ -87,6 +90,10 @@ export function createFiscalHost(deps) {
   const journal = deps.journal;
   const invoiceWaitMs = deps.invoiceWaitMs ?? INVOICE_WAIT_MS;
   const idleCloseMs = deps.idleCloseMs ?? IDLE_CLOSE_MS;
+  const recoveryIntervalMs = deps.recoveryIntervalMs ?? RECOVERY_INTERVAL_MS;
+  const flush = async () => {
+    await journal.flush?.();
+  };
 
   /** registro → runtime */
   const runtimes = new Map();
@@ -95,7 +102,7 @@ export function createFiscalHost(deps) {
   function runtimeFor(m) {
     let rt = runtimes.get(m.registro);
     if (!rt) {
-      rt = { queue: Promise.resolve(), session: null, port: m.port, idleTimer: null, last: null, busy: false };
+      rt = { queue: Promise.resolve(), session: null, port: m.port, protocol: null, idleTimer: null, last: null, busy: false };
       runtimes.set(m.registro, rt);
     }
     return rt;
@@ -119,17 +126,20 @@ export function createFiscalHost(deps) {
   }
 
   async function ensureSession(m, rt) {
-    if (rt.session && !rt.session.closed && rt.port === m.port) return rt.session;
+    const protocol = protocolOf(m.protocol);
+    if (rt.session && !rt.session.closed && rt.port === m.port && rt.protocol === protocol) return rt.session;
     if (rt.session) await closeSession(rt);
     rt.port = m.port;
-    const link = await deps.openLink(m.port);
-    rt.session = createHkaSession(link, { log, ...(deps.sessionOptions ?? {}) });
+    rt.protocol = protocol;
+    // Each protocol has its own line settings: the port opens for one.
+    const link = await deps.openLink(m.port, { protocol });
+    rt.session = driverFor(protocol).createSession(link, { log, ...(deps.sessionOptions ?? {}) });
     return rt.session;
   }
 
   /**
-   * Run `fn(session)` alone on the machine. A port that won't open becomes
-   * { portError } instead of a throw.
+   * Run `fn(session, driver)` alone on the machine. A port that won't open
+   * becomes { portError } instead of a throw.
    */
   function withMachine(m, fn) {
     const rt = runtimeFor(m);
@@ -145,7 +155,7 @@ export function createFiscalHost(deps) {
         return { portError: rt.last.message };
       }
       try {
-        return await fn(session);
+        return await fn(session, driverFor(m.protocol));
       } catch (e) {
         // A link that died mid-conversation: drop it, the next run reopens.
         if (session.closed) await closeSession(rt);
@@ -264,6 +274,7 @@ export function createFiscalHost(deps) {
   // ── recovery ────────────────────────────────────────────────────────
 
   async function recoverOn(session, m) {
+    const driver = driverFor(m.protocol);
     for (const rec of journal.inFlight()) {
       if (rec.registro !== m.registro || rec.r !== m.restaurant_id) continue;
       if (rec.state === "accepted") {
@@ -272,8 +283,15 @@ export function createFiscalHost(deps) {
         finish(rec, { status: "not_printed", error: "restarted", message: "El bridge se reinició antes de imprimir la factura." });
         continue;
       }
-      const started = rec.started ?? {};
-      const out = await recoverInvoice(session, {
+      if (!rec.started) {
+        // Cut short before the "body" step was journaled, and that record is
+        // written before the first command that opens a document: the
+        // machine got reads only, so there is nothing to look for on it.
+        finish(rec, { status: "not_printed", error: "restarted", message: "La factura no llegó a enviarse a la máquina." });
+        continue;
+      }
+      const started = rec.started;
+      const out = await driver.recoverInvoice(session, {
         step: rec.step ?? "body",
         doc: rec.doc ?? "factura",
         lastFactura: started.lastFactura,
@@ -285,6 +303,7 @@ export function createFiscalHost(deps) {
       });
       if (out) finish(rec, out);
     }
+    await flush();
   }
 
   function pendingFor(m) {
@@ -350,14 +369,15 @@ export function createFiscalHost(deps) {
       recorded_at: null,
       created_at: now(),
     });
-    const run = withMachine(m, async (session) => {
+    const run = withMachine(m, async (session, driver) => {
       if (pendingFor(m)) await recoverOn(session, m);
       rec.state = "started";
       rec.started_at = now();
       journal.save(rec);
-      const outcome = await runInvoice(session, plan, {
+      await flush();
+      const outcome = await driver.runInvoice(session, plan, {
         log,
-        onStep: (step, data) => {
+        onStep: async (step, data) => {
           rec.step = step;
           if (step === "body") {
             rec.started = {
@@ -372,12 +392,24 @@ export function createFiscalHost(deps) {
           }
           if (step === "paying") rec.totals = data.totals;
           journal.save(rec); // durable before the next command goes out
+          await flush();
         },
       });
-      return finish(rec, outcome);
+      const done = finish(rec, outcome);
+      await flush();
+      return done;
     }).then(
-      (r) => (r && r.portError ? finish(rec, { status: "blocked", error: "port_unavailable", message: r.portError }) : r),
-      (e) => finish(rec, { status: "interrupted", error: "link", message: `Se perdió la conexión con la máquina (${e.message}).` }),
+      async (r) => {
+        if (!(r && r.portError)) return r;
+        const done = finish(rec, { status: "blocked", error: "port_unavailable", message: r.portError });
+        await flush();
+        return done;
+      },
+      async (e) => {
+        const done = finish(rec, { status: "interrupted", error: "link", message: `Se perdió la conexión con la máquina (${e.message}).` });
+        await flush();
+        return done;
+      },
     );
     void run;
     return { status: 200, body: await waitView(rec, run) };
@@ -396,6 +428,7 @@ export function createFiscalHost(deps) {
     return {
       registro: m.registro,
       model: m.model,
+      protocol: protocolOf(m.protocol),
       port: m.port,
       busy: !!rt?.busy,
       last: rt?.last ?? null,
@@ -405,14 +438,17 @@ export function createFiscalHost(deps) {
   /** Light summary for /lan/v1/hello. */
   function summary(restaurantId) {
     return {
-      machines: machines.filter((m) => m.restaurant_id === restaurantId).map((m) => ({ registro: m.registro, model: m.model })),
+      machines: machines
+        .filter((m) => m.restaurant_id === restaurantId)
+        .map((m) => ({ registro: m.registro, model: m.model, protocol: protocolOf(m.protocol) })),
       unrecorded: journal.unrecorded(restaurantId).length,
     };
   }
 
   /**
-   * Machines of the restaurant; `live` asks each one (ENQ + S1) unless it's
-   * busy printing, in which case the cached status stands.
+   * Machines of the restaurant; `live` asks each one (HKA: ENQ + S1; PNP:
+   * the status read) unless it's busy printing, in which case the cached
+   * status stands.
    */
   async function status(restaurantId, { live = false } = {}) {
     const mine = machines.filter((m) => m.restaurant_id === restaurantId);
@@ -422,18 +458,11 @@ export function createFiscalHost(deps) {
           const rt = runtimeFor(m);
           if (rt.busy) return;
           await within(
-            withMachine(m, async (session) => {
-              const st = await session.enq();
-              rt.last = st
-                ? { at: now(), ok: st.ready, sts: st, error: st.ready ? null : st.error ?? (st.docOpen !== "none" ? "document_open" : "not_ready"), message: st.message }
+            withMachine(m, async (session, driver) => {
+              const live = await driver.liveStatus(session);
+              rt.last = live
+                ? { at: now(), ...live }
                 : { at: now(), ok: false, error: "no_response", message: "La máquina fiscal no responde." };
-              if (st) {
-                try {
-                  const s1 = parseS1(await session.read("S1"));
-                  rt.last.lastFactura = s1.lastFactura;
-                  rt.last.zCounter = s1.zCounter;
-                } catch {}
-              }
             }),
             8_000,
           );
@@ -457,38 +486,48 @@ export function createFiscalHost(deps) {
 
   /**
    * Probe a port (reads only) and, when asked and everything matches, save
-   * it as this restaurant's machine for `registro`.
+   * it as this restaurant's machine for `registro`. The protocol is the
+   * saved machine's, the one asked for, or found: HKA first (the machines
+   * already in the field), then PNP — each probe opens the port with its
+   * own line settings, and a machine of the other family stays silent.
+   * @param {string} restaurantId
+   * @param {{ port: string, registro: string, rif: string, save: boolean, protocol?: "hka" | "pnp" }} req
    */
-  async function connect(restaurantId, { port, registro, rif, save }) {
+  async function connect(restaurantId, req) {
+    const { port, registro, rif, save, protocol } = req;
     const existing = machines.find((m) => m.port === port);
     if (existing && existing.restaurant_id !== restaurantId) {
       return { ok: false, error: "port_taken", message: "Ese puerto ya está conectado a la máquina de otro restaurante." };
     }
-    const probeTarget = existing ?? { restaurant_id: restaurantId, port, registro: `PROBE${port.replace(/[^A-Za-z0-9]/g, "")}`.slice(0, 16) };
-    const r = await withMachine(probeTarget, (session) => probeMachine(session));
-    if (r.portError) return { ok: false, error: "port_unavailable", message: r.portError };
-    if (!r.ok) return { ok: false, error: r.error, message: r.message };
-    const identity = {
-      model: r.model,
-      country: r.country,
-      registro: r.s1.registro,
-      rif: r.s1.rif,
-      lastFactura: r.s1.lastFactura,
-      lastNotaCredito: r.s1.lastNotaCredito,
-      lastNoFiscal: r.s1.lastNoFiscal,
-      zCounter: r.s1.zCounter,
-      fmReportCounter: r.s1.fmReportCounter,
-      date: r.s1.date,
-      time: r.s1.time,
-      mode: r.status.mode,
-      ready: r.status.ready,
-      statusMessage: r.status.message,
-      flags: { 21: r.s3.flags[21], 50: r.s3.flags[50], 63: r.s3.flags[63] },
-      rates: r.s3.rates,
-      igtf: r.s3.igtf,
-    };
+    const placeholder = `PROBE${port.replace(/[^A-Za-z0-9]/g, "")}`.slice(0, 16);
+    const asked = PROTOCOLS.includes(protocol) ? [protocol] : null;
+    const order = asked ?? (existing ? [protocolOf(existing.protocol), ...PROTOCOLS.filter((p) => p !== protocolOf(existing.protocol))] : [...PROTOCOLS]);
+    let r = null;
+    let found = null;
+    for (const proto of order) {
+      const target = existing
+        ? { ...existing, protocol: proto }
+        : { restaurant_id: restaurantId, port, registro: placeholder, protocol: proto };
+      r = await withMachine(target, (session, driver) => driver.probe(session));
+      if (r.portError) break;
+      if (r.ok) {
+        found = proto;
+        break;
+      }
+      log(`fiscal: ${port} no respondió como ${proto.toUpperCase()}`);
+    }
+    // The probes ran under a placeholder (a new port) or with another
+    // protocol than the saved one: release the port now; the machine
+    // reopens it under its own queue and settings.
+    const rt = runtimes.get(existing ? existing.registro : placeholder);
+    if (rt && (!existing || rt.protocol !== protocolOf(existing.protocol))) await closeSession(rt);
+    if (!existing) runtimes.delete(placeholder);
+    if (r?.portError) return { ok: false, error: "port_unavailable", message: r.portError };
+    if (!found) return { ok: false, error: r?.error ?? "no_response", message: r?.message ?? "La máquina fiscal no responde." };
+
+    const identity = r.identity;
     const match = {
-      model: identity.model === PP9_PLUS_MODEL,
+      model: identity.modelSupported === true,
       registro: identity.registro.toUpperCase() === String(registro ?? "").toUpperCase(),
       rif: normalizeRif(identity.rif) === normalizeRif(rif),
     };
@@ -500,19 +539,13 @@ export function createFiscalHost(deps) {
         registro: identity.registro.toUpperCase(),
         rif: identity.rif,
         model: identity.model,
+        protocol: found,
         connected_at: new Date(now()).toISOString(),
       };
       machines = [...machines.filter((m) => m.registro !== entry.registro && m.port !== port), entry];
       deps.saveMachines(machines);
       saved = true;
-      log(`fiscal: máquina ${entry.registro} conectada en ${port}`);
-    }
-    if (!existing) {
-      // The probe ran under a placeholder registro: release its port now
-      // (a saved machine reopens it under its own queue).
-      const rt = runtimes.get(probeTarget.registro);
-      if (rt) await closeSession(rt);
-      runtimes.delete(probeTarget.registro);
+      log(`fiscal: máquina ${entry.registro} (${identity.modelName ?? identity.model}) conectada en ${port}`);
     }
     return { ok: true, identity, match, saved };
   }
@@ -535,18 +568,21 @@ export function createFiscalHost(deps) {
   async function safeOp(restaurantId, registro, fn) {
     const m = findMachine(restaurantId, registro);
     if (!m) return { ok: false, error: "unknown_machine" };
-    const r = await withMachine(m, async (session) => {
+    const r = await withMachine(m, async (session, driver) => {
       if (pendingFor(m)) await recoverOn(session, m);
-      return fn(session);
+      return fn(session, driver);
     });
     if (r.portError) return { ok: false, error: "port_unavailable", message: r.portError };
     return r;
   }
 
-  const recoveryTimer = setInterval(() => {
-    if (machines.some(pendingFor)) void recover();
-  }, RECOVERY_INTERVAL_MS);
-  recoveryTimer.unref?.();
+  const recoveryTimer =
+    recoveryIntervalMs > 0
+      ? setInterval(() => {
+          if (machines.some(pendingFor)) void recover();
+        }, recoveryIntervalMs)
+      : null;
+  recoveryTimer?.unref?.();
 
   return {
     get machines() {
@@ -568,11 +604,18 @@ export function createFiscalHost(deps) {
       return rec && rec.r === restaurantId ? view(rec) : { ok: false, error: "unknown_job" };
     },
     ack: (restaurantId, jobKeys) => journal.markRecorded(restaurantId, jobKeys),
-    test: (restaurantId, registro, lines) => safeOp(restaurantId, registro, (s) => printNoFiscal(s, lines)),
-    reportX: (restaurantId, registro) => safeOp(restaurantId, registro, (s) => printReportX(s)),
+    test: (restaurantId, registro, lines) => safeOp(restaurantId, registro, (s, d) => d.printNoFiscal(s, lines)),
+    reportX: (restaurantId, registro) => safeOp(restaurantId, registro, (s, d) => d.printReportX(s)),
+    /**
+     * `fn(session, driver)` alone on the machine, after recovering what was
+     * cut short. No bridge route calls it: it is how the app's direct
+     * connection runs its own operations (Reporte Z) on the same queue as
+     * the facturas.
+     */
+    run: (restaurantId, registro, fn) => safeOp(restaurantId, registro, fn),
     recover,
     async close() {
-      clearInterval(recoveryTimer);
+      if (recoveryTimer) clearInterval(recoveryTimer);
       for (const rt of runtimes.values()) await closeSession(rt);
     },
   };
