@@ -13,7 +13,8 @@
 // claims — is injected by index.mjs, which keeps this file testable under
 // Node (src/lib/printing/bridge-lan-server.test.ts).
 //
-//   GET  /               human check ("¿llega la tablet a la PC?")
+//   GET  /               human check ("¿llega la tablet a la PC?"); on the
+//                        bridge PC itself, the status page (0.9.10)
 //   POST /lan/v1/hello   reachability + token check + this restaurant's printers
 //   POST /lan/v1/print   { job_key, source, printer_id, kind, payload, order_id? }
 //   POST /lan/v1/retry   { job_key } — reprint an offline ticket that failed
@@ -41,11 +42,19 @@
 //   POST /lan/v1/fiscal/disconnect  { registro }
 //   POST /lan/v1/fiscal/test        { registro, lines? } — documento no fiscal
 //   POST /lan/v1/fiscal/report-x    { registro } — Reporte X
+//
+// 0.9.10 — status page (panel.mjs, panel-page.mjs). Answered only to a
+// browser on the bridge PC (loopback + a local Host); every other device
+// gets 404, and GET / keeps answering it the one-line check.
+//   GET  /panel/status   what the page shows
+//   POST /panel/test     { printer_id } — test ticket, no app or internet
 
 import http from "node:http";
 import { LAN_JOB_KEY_RE } from "./lan-journal.mjs";
 import { OPS_ENVELOPE_MAX_BYTES, OPS_KEY_RE } from "./lan-ops.mjs";
 import { RELAY_TABLES, RELAY_WAIT_MAX_MS } from "./lan-relay.mjs";
+import { isPanelAction, isPanelClient } from "./panel.mjs";
+import { PANEL_CSP } from "./panel-page.mjs";
 
 export const LAN_DEFAULT_PORT = 7373;
 export const LAN_BODY_LIMIT_BYTES = 256 * 1024;
@@ -406,6 +415,11 @@ const ROUTES_080 = {
  *   fiscalDisconnect?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalTest?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalReportX?: (claims: object, req: object) => Promise<Reply> | Reply,
+ *   panel?: {
+ *     page: () => string,
+ *     status: () => object,
+ *     test: (printerId: string) => Promise<Reply> | Reply,
+ *   },
  *   log?: (...a: unknown[]) => void,
  *   rate?: { windowMs: number, max: number },
  *   bodyLimit?: number,
@@ -474,6 +488,55 @@ export function createLanServer(deps) {
     const originOk = isAllowedOrigin(origin, deps.allowedOrigins);
     /** @type {Record<string, string>} */
     const cors = originOk ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+
+    // 0.9.10: the status page, for a browser on this PC only.
+    const panel = deps.panel && isPanelClient(req) ? deps.panel : null;
+    if (panel && req.method === "GET" && url === "/") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy": PANEL_CSP,
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+      });
+      res.end(panel.page());
+      return;
+    }
+    if (url.startsWith("/panel/")) {
+      if (!panel) {
+        send(res, 404, { ok: false, error: "not_found" }, {});
+        return;
+      }
+      if (req.method === "GET" && url === "/panel/status") {
+        send(res, 200, panel.status(), {});
+        return;
+      }
+      if (req.method === "POST" && url === "/panel/test") {
+        // Only the page's own button: another site open on this PC can
+        // reach the socket, but not with this Origin.
+        if (!isPanelAction(req)) {
+          send(res, 403, { ok: false, error: "origin" }, {});
+          return;
+        }
+        let body;
+        try {
+          body = await readJson(req);
+        } catch {
+          send(res, 400, { ok: false, error: "bad_request" }, {});
+          return;
+        }
+        const id = body && typeof body === "object" ? body.printer_id : null;
+        if (typeof id !== "string" || !UUID_RE.test(id)) {
+          send(res, 400, { ok: false, error: "printer_id" }, {});
+          return;
+        }
+        const out = await panel.test(id);
+        send(res, out.status, out.body, {});
+        return;
+      }
+      send(res, 404, { ok: false, error: "not_found" }, {});
+      return;
+    }
 
     if (req.method === "GET" && (url === "/" || url === "/lan/v1")) {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });

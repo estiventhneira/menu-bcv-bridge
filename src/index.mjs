@@ -32,6 +32,10 @@
  * installer's helper pins that IP to the printer's MAC on this PC
  * (arp-pin.mjs; Windows, installer run as administrator).
  *
+ * 0.9.10 gives the bridge a face: a status page at http://127.0.0.1:7373/
+ * for whoever is at this PC (panel.mjs, panel-page.mjs) — connection, each
+ * printer, the last tickets, a test print.
+ *
  * One process can drive many printers across one or more restaurants on the
  * same PC (e.g. a restaurant and its sucursal): run `pair` once per
  * restaurant — the same device account accumulates them.
@@ -83,6 +87,8 @@ import { createOpsStore } from "./lan-ops.mjs";
 import { createOpsUploader } from "./lan-upload.mjs";
 import { createTicketArchive } from "./lan-archive.mjs";
 import { lanTokenHasScope } from "./lan-token.mjs";
+import { buildPanelStatus, createTicketBoard, friendlyError } from "./panel.mjs";
+import { renderPanelPage } from "./panel-page.mjs";
 import { peekFiscal, signFiscal, validateCreditPlan, validatePlan, verifyFiscal } from "./fiscal-plan.mjs";
 import { createFiscalJournal } from "./fiscal/fiscal-journal.mjs";
 import { createFiscalHost, parseFiscalMachines } from "./fiscal/fiscal-host.mjs";
@@ -274,6 +280,12 @@ let cloudReady = cfg.mode !== "device";
 // When it became ready (performance.now()), for the cloud watchdog.
 let cloudReadyAt = cloudReady ? performance.now() : null;
 const lanRetryTimers = new Map(); // job_key -> timeout
+// Status page (0.9.10, panel.mjs): the tickets this run printed, when it
+// started, and why the watchdog ended the last run (if it did).
+const board = createTicketBoard();
+const STARTED_AT = Date.now();
+let lastWatchdogRestart = null;
+const panelTests = new Set(); // printer ids with a test from the page in flight
 // Restart reasons for the next start (0.9.8, watchdog.mjs).
 const WATCHDOG_FILE = path.join(STATE_DIR, "watchdog.json");
 // A second bridge in the same restaurant stands by (0.9.8, printer-owner.mjs).
@@ -345,6 +357,7 @@ async function reloadPrinters() {
     }
   }
   follow.retain(new Set([...printers].filter(([, p]) => p.transport === "wifi").map(([id]) => id)));
+  board.retain(new Set(printers.keys()));
   const describe = (p) => p.transport === "wifi"
     ? `${p.name}@${p.host}:${p.port}${p.host !== p.configured_host ? ` (guardada ${p.configured_host})` : ""}`
     : `${p.name}@spooler:${p.os_printer_name}`;
@@ -742,9 +755,11 @@ async function runJob(job, printer) {
 
     log(`printing job ${job.id} → ${printer.name} (${printer.transport})${lan ? " [red local]" : ""}${blind ? " [sin nube]" : ""}${rescue ? " [respaldo: el otro bridge no avanza]" : ""}`);
     if (rescue) standby.noteHandled(printer.id, job.id);
+    board.start(job, printer, lan ? "lan" : "cloud");
     const bytes = renderJob(job, printer);
     await sendToPrinter(printer, bytes);
     noteSendSuccess(printer);
+    board.printed(job, printer, lan ? "lan" : "cloud");
     archiveTicket({ ...job, order_id: job.order_id ?? claimedOrderId }, printer, lan ? "lan" : "cloud");
     if (blind) {
       lanStore?.markPrinted(job.id, { src: "cloud", pid: job.printer_id, kind: job.kind, acked: false });
@@ -761,6 +776,7 @@ async function runJob(job, printer) {
     return "printed";
   } catch (e) {
     log(`FAIL job ${job.id}: ${e.message}`);
+    board.failed(job, printer, lan ? "lan" : "cloud", e.message);
     noteSendFailure(printer, e);
     const notConnected = restIfUnreachable(printer, e);
     // Never claimed (printed blind over the LAN): the row is still pending in
@@ -827,15 +843,18 @@ async function markDone(jobId) {
 async function runOfflineLanJob(job, printer) {
   try {
     log(`printing LAN job ${job.id} → ${printer.name} (${printer.transport}, pedido sin conexión)`);
+    board.start(job, printer, "offline");
     const bytes = renderJob(job, printer);
     await sendToPrinter(printer, bytes);
     noteSendSuccess(printer);
+    board.printed(job, printer, "offline");
     archiveTicket(job, printer, "offline");
     lanStore.markPrinted(job.id, { src: "offline", pid: job.printer_id, kind: job.kind, acked: true });
     log(`ok LAN job ${job.id} (${bytes.length} bytes)`);
     return "printed";
   } catch (e) {
     log(`FAIL LAN job ${job.id}: ${e.message}`);
+    board.failed(job, printer, "offline", e.message);
     noteSendFailure(printer, e);
     restIfUnreachable(printer, e);
     const rec = lanStore.getJob(job.id);
@@ -1150,9 +1169,11 @@ async function ticketReprint(claims, req) {
   };
   inFlight.add(job.id);
   const run = serialized(printerId, async () => {
+    board.start(job, printer, "reprint");
     const bytes = renderJob(job, printer);
     await sendToPrinter(printer, bytes);
     noteSendSuccess(printer);
+    board.printed(job, printer, "reprint");
     archiveTicket(job, printer, "reprint", { reprintOf: rec.id, userId: claims.u });
     log(`lan: reimpresión de ${rec.kind} → ${printer.name} (${rec.order_number ?? rec.label ?? rec.id.slice(0, 8)})`);
   }).finally(() => inFlight.delete(job.id));
@@ -1161,6 +1182,7 @@ async function ticketReprint(claims, req) {
       () => "printed",
       (e) => {
         log(`lan: falló la reimpresión → ${printer.name}: ${e.message}`);
+        board.failed(job, printer, "reprint", e.message);
         noteSendFailure(printer, e);
         return { error: e.message };
       },
@@ -1269,6 +1291,97 @@ async function fiscalReportX(claims, req) {
   return { status: 200, body: await fiscalHost.reportX(claims.r, req.registro) };
 }
 
+// ── Status page (0.9.10, panel.mjs) ──────────────────────────────────────
+
+/** What the page at http://127.0.0.1:<port>/ shows right now. */
+function panelStatus() {
+  const mono = performance.now();
+  const net = follow.report().printers;
+  const journal = lanStore?.stats() ?? null;
+  return buildPanelStatus({
+    version: VERSION,
+    label: cfg.label,
+    platform: process.platform,
+    now: Date.now(),
+    startedAt: STARTED_AT,
+    cloudReady,
+    cloudAnswerAgoMs: cloud.state.lastResponseAt === null ? null : mono - cloud.state.lastResponseAt,
+    lan: { port: lanPort, addresses: lanAddresses() },
+    printers: [...printers.values()].map((p) => ({
+      id: p.id,
+      name: p.name,
+      transport: p.transport,
+      host: p.host,
+      port: p.port,
+      os_printer_name: p.os_printer_name,
+      held_by_other: heldByOtherBridge(p.claimed_by, DEVICE_ID),
+      resting: rests.isResting(p.id, mono),
+      os_missing: p.transport === "usb_bridge" && localOsPrinters !== null && !localOsPrinters.has(p.os_printer_name),
+      net: net[p.id] ?? null,
+    })),
+    board: board.snapshot(),
+    printing: inFlight.size,
+    // Failed = the last 24 h, the same ones the app lists for «Reimprimir».
+    offline: journal
+      ? { queued: journal.queued, failed: lanStore.failedJobs({ limit: 99 }).length, unacked: journal.unacked }
+      : null,
+    opsQueued: opsStore?.stats().queued ?? 0,
+    fiscal: fiscalHost?.machines.map((m) => ({ registro: m.registro, port: m.port })) ?? [],
+    lastRestart: lastWatchdogRestart,
+  });
+}
+
+/**
+ * «Imprimir prueba» on the page: a test ticket straight to the printer, in
+ * its turn behind whatever it is printing. No cloud row and no archive copy,
+ * so it works without internet and before the bridge signed in. A test that
+ * prints ends the printer's rest, and the tickets that waited go out.
+ */
+async function panelTest(printerId) {
+  const printer = printers.get(printerId);
+  if (!printer) return { status: 404, body: { ok: false, error: "unknown_printer", message: "Esa impresora ya no está en este bridge." } };
+  if (panelTests.has(printerId)) return { status: 409, body: { ok: false, error: "busy", message: "Ya hay una prueba en curso." } };
+  const job = {
+    id: `panel-test-${crypto.randomUUID()}`,
+    restaurant_id: printer.restaurant_id,
+    printer_id: printerId,
+    kind: "test",
+    payload: {
+      kind: "test",
+      restaurant_name: "Andes Cocina",
+      order_number: "TEST",
+      order_type: "dine_in",
+      created_at: new Date().toISOString(),
+      items: [{ quantity: 1, name: `Prueba desde el Print Bridge — ${printer.name}` }],
+    },
+  };
+  panelTests.add(printerId);
+  inFlight.add(job.id);
+  try {
+    await serialized(printerId, async () => {
+      board.start(job, printer, "panel");
+      await sendToPrinter(printer, renderJob(job, printer));
+    });
+    const wasResting = rests.isResting(printer.id, performance.now());
+    noteSendSuccess(printer);
+    board.printed(job, printer, "panel");
+    log(`panel: prueba → ${printer.name}`);
+    if (wasResting && cloudReady) void drainPending();
+    return { status: 200, body: { ok: true } };
+  } catch (e) {
+    board.failed(job, printer, "panel", e.message);
+    noteSendFailure(printer, e);
+    log(`panel: falló la prueba → ${printer.name}: ${e.message}`);
+    return {
+      status: 200,
+      body: { ok: false, error: "print", message: friendlyError(e.message, process.platform === "win32" ? "Windows" : "Esta computadora") },
+    };
+  } finally {
+    panelTests.delete(printerId);
+    inFlight.delete(job.id);
+  }
+}
+
 async function startLanServer() {
   if (!lanEnabled) {
     log(cfg.mode === "device"
@@ -1305,6 +1418,11 @@ async function startLanServer() {
           fiscalReportX,
         }
       : {}),
+    panel: {
+      page: () => renderPanelPage({ version: VERSION }),
+      status: panelStatus,
+      test: panelTest,
+    },
     log,
   });
   try {
@@ -1315,6 +1433,7 @@ async function startLanServer() {
   }
   const addrs = lanAddresses();
   log(`lan: escuchando en ${addrs.length ? addrs.map((a) => `${a}:${lanPort}`).join(", ") : `puerto ${lanPort} (sin red)`}`);
+  log(`panel: el estado del bridge se ve en esta PC, en http://127.0.0.1:${lanPort}/`);
   if (lanSecrets.size === 0) log("lan: aún sin claves — se descargan al conectar con la nube");
   setInterval(() => lanStore.compact(), 24 * 60 * 60_000);
   // 0.8.0 housekeeping: purge settled relay orders every minute, rewrite the
@@ -1608,6 +1727,7 @@ async function main() {
   // cloud one waits for it.
   const lastRestart = takeMarker(WATCHDOG_FILE);
   if (lastRestart) {
+    lastWatchdogRestart = lastRestart;
     const why = lastRestart.check === "loop" ? "estaba congelado" : "la nube no le respondía";
     log(`watchdog: el bridge se reinició solo a las ${lastRestart.at} (${why} hace ${lastRestart.silent_s ?? "?"} s)`);
   }

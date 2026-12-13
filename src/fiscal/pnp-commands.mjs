@@ -11,6 +11,11 @@
 // and 0x4D 'S' (prints the configuration) are refused too. The Reporte Z
 // (0x39 'Z') passes only with `allow.reportZ`, which only the app's direct
 // connection sets, from a dialog a person confirmed (as for the HKA family).
+//
+// Two dialects share the frames (dialectRules): the NetSoft RIGAZSA, and
+// Desarrollos PNP's own machines (PF220A, PF300A, PFT88A…, manual v5.4),
+// which close with 'T' instead of 'E', have no cancel command (0x44) and
+// allow at most 3 consecutive text lines.
 
 import { EMPTY, fieldText } from "./pnp-frame.mjs";
 
@@ -69,16 +74,23 @@ export function assertAllowed(cmd, fields, allow = {}) {
     case CMD.NF_TEXT:
       return;
     case CMD.NF_CLOSE:
-      if (f0 !== "E") throw new PnpForbiddenCommandError(cmd, "cierre sin calificador");
+      // 'E' (the RIGAZSA requires it) or nothing (a PNP machine's plain close).
+      if (fields.length > 0 && f0 !== "E") throw new PnpForbiddenCommandError(cmd, `calificador ${f0}`);
       return;
     case CMD.ITEM:
       if (fields[4] !== "M") throw new PnpForbiddenCommandError(cmd, "solo ítems que suman");
+      // The PNP manual's 8-field form: the last three are unused.
+      if (fields.length !== 5 && !(fields.length === 8 && fields.slice(5).every((f) => f === EMPTY))) {
+        throw new PnpForbiddenCommandError(cmd, "campos de ítem");
+      }
       return;
     case CMD.CANCEL:
       if (fields[2] !== "C") throw new PnpForbiddenCommandError(cmd, "solo anular");
       return;
     case CMD.CLOSE:
-      if (f0 !== "A" && f0 !== "E") throw new PnpForbiddenCommandError(cmd, `calificador ${f0}`);
+      // 'A' partial, 'E' (RIGAZSA) / 'T' (PNP) close. Never 'B'/'U' (IGTF).
+      if (f0 !== "A" && f0 !== "E" && f0 !== "T") throw new PnpForbiddenCommandError(cmd, `calificador ${f0}`);
+      if (fields.slice(1).some((f) => f !== EMPTY)) throw new PnpForbiddenCommandError(cmd, "monto de IGTF");
       return;
     case CMD.REPORT:
       if (f0 === "X") return;
@@ -138,7 +150,9 @@ export function wrapWords(text, width, maxLines) {
   return lines.slice(0, maxLines);
 }
 
-/** @typedef {{ cmd: number, fields: string[], kind: "entry" | "print" }} PnpCommand */
+/** `alt`: sent instead, once, only after the machine answered ERROR to
+ *  this one (an ERROR reply means it didn't run).
+ * @typedef {{ cmd: number, fields: string[], kind: "entry" | "print", alt?: PnpCommand }} PnpCommand */
 
 /** "dd/mm/yyyy" → "AAMMDD"; null when malformed. */
 export function creditDate(date) {
@@ -198,8 +212,9 @@ export function commentCommands(text) {
 /**
  * 0x41 + 0x42 for one item line: a long description goes first on text
  * lines (word-wrapped), its last part rides on the item itself.
- * @param {{ description: string, qtyMilli: number, priceCents: number, tax: string }} line
+ * @param {{ description: string, qtyMilli: number, priceCents: number, tax: string, fields?: 5 | 8 }} line
  *   tax: "1600" (the general rate as the machine has it) or "E" (exento)
+ *   fields: 8 sends the PNP manual's form, with the 5-field one as `alt`
  * @returns {PnpCommand[]}
  */
 export function itemCommands(line) {
@@ -213,18 +228,50 @@ export function itemCommands(line) {
     throw new Error(`precio inválido (${line.priceCents})`);
   }
   if (!/^(?:\d{1,4}|E)$/.test(line.tax)) throw new Error(`tasa inválida (${line.tax})`);
-  return [
-    ...parts.map((p) => ({ cmd: 0x41, fields: [p], kind: "entry" })),
-    { cmd: 0x42, fields: [last, String(line.qtyMilli), String(line.priceCents), line.tax, "M"], kind: "entry" },
-  ];
+  const fields = [last, String(line.qtyMilli), String(line.priceCents), line.tax, "M"];
+  /** @type {PnpCommand} */
+  const item =
+    line.fields === 8
+      ? // The PNP manual's form first; the 5-field one only after an ERROR
+        // reply (the item didn't go in), as the RIGAZSA takes it.
+        { cmd: 0x42, fields: [...fields, EMPTY, EMPTY, EMPTY], kind: "entry", alt: { cmd: 0x42, fields, kind: "entry" } }
+      : { cmd: 0x42, fields, kind: "entry" };
+  return [...parts.map((p) => ({ cmd: 0x41, fields: [p], kind: "entry" })), item];
+}
+
+/**
+ * Drop text lines so no run of consecutive 0x41 is longer than `max` (PNP
+ * machines refuse the 4th). The run's first lines go: a comment before a
+ * long item name goes before the start of that name.
+ * @param {PnpCommand[]} cmds
+ * @param {number | null} max
+ */
+export function limitTextRuns(cmds, max) {
+  if (!max) return cmds;
+  const out = [];
+  let run = [];
+  const flush = () => {
+    out.push(...run.slice(Math.max(0, run.length - max)));
+    run = [];
+  };
+  for (const c of cmds) {
+    if (c.cmd === 0x41) {
+      run.push(c);
+      continue;
+    }
+    flush();
+    out.push(c);
+  }
+  flush();
+  return out;
 }
 
 /** 0x41 lines after the partial close (rate footer, motivo of an NC). */
-export function footerCommands(lines) {
+export function footerCommands(lines, rules = dialectRules("rigazsa")) {
   return (lines ?? [])
-    .map((l) => fieldText(l, PNP_WIDTHS.textAfterTotal))
+    .map((l) => fieldText(l, rules.footerWidth))
     .filter(Boolean)
-    .slice(0, 6)
+    .slice(0, rules.footerLines)
     .map((l) => ({ cmd: 0x41, fields: [l], kind: "entry" }));
 }
 
@@ -253,12 +300,76 @@ export function reportVariants(report) {
 export const NF_CLOSE_COMMAND = Object.freeze({ cmd: 0x4a, fields: ["E"], kind: "print" });
 
 /** Documento no fiscal: open, lines, close. */
-export function noFiscalCommands(lines) {
+export function noFiscalCommands(lines, rules = dialectRules("rigazsa")) {
   const out = [{ cmd: 0x48, fields: [], kind: "print" }];
   for (const l of lines ?? []) {
-    const t = fieldText(l, PNP_WIDTHS.noFiscal);
+    const t = fieldText(l, rules.noFiscalWidth);
     if (t) out.push({ cmd: 0x49, fields: [t], kind: "print" });
   }
-  out.push(NF_CLOSE_COMMAND);
+  out.push(rules.nfClose);
   return out;
+}
+
+// ── dialects ────────────────────────────────────────────────────────────
+
+/** @typedef {"rigazsa" | "pnp"} PnpDialect */
+
+/** The saved model's dialect: "PNP" is a Desarrollos PNP machine; anything
+ *  else (RIGAZSA, or a machine saved before models were kept) the RIGAZSA. */
+export function dialectOf(model) {
+  return String(model ?? "").trim().toUpperCase() === "PNP" ? "pnp" : "rigazsa";
+}
+
+/** 0x45 'T' — a PNP machine's close (RIGAZSA: 'E'). Field 2 is the IGTF
+ *  amount, only for 'B'/'U': sent empty only after an ERROR reply. */
+const PNP_FINAL_CLOSE = Object.freeze({
+  cmd: 0x45,
+  fields: ["T"],
+  kind: "print",
+  alt: Object.freeze({ cmd: 0x45, fields: ["T", EMPTY], kind: "print" }),
+});
+
+/** 0x4A plain — a PNP machine's DNF close. With 'E' it would print the next
+ *  factura's header and accept only a factura after it (manual v5.4), so
+ *  'E' goes only after an ERROR reply. */
+const PNP_NF_CLOSE = Object.freeze({ cmd: 0x4a, fields: [], kind: "print", alt: NF_CLOSE_COMMAND });
+
+const RULES = Object.freeze({
+  rigazsa: Object.freeze({
+    dialect: "rigazsa",
+    finalClose: FINAL_CLOSE,
+    nfClose: NF_CLOSE_COMMAND,
+    /** null: this machine has no cancel command. */
+    cancel: CANCEL_COMMAND,
+    /** 0x4D 'N' (RIGAZSA) or 0x38 'W' (PNP). */
+    ratesFrom: "config",
+    itemFields: /** @type {5 | 8} */ (5),
+    /** Exento lines (the propina) can be sent. */
+    exempt: true,
+    footerWidth: PNP_WIDTHS.textAfterTotal,
+    footerLines: 6,
+    noFiscalWidth: PNP_WIDTHS.noFiscal,
+    /** Longest run of consecutive 0x41 lines (null: no limit we know of). */
+    maxTextRun: null,
+  }),
+  pnp: Object.freeze({
+    dialect: "pnp",
+    finalClose: PNP_FINAL_CLOSE,
+    nfClose: PNP_NF_CLOSE,
+    cancel: null,
+    ratesFrom: "status",
+    itemFields: /** @type {5 | 8} */ (8),
+    // The manual doesn't say how an exento item's rate is written; a wrong
+    // one leaves a factura open that only a power cycle cancels.
+    exempt: false,
+    footerWidth: 40,
+    footerLines: 3,
+    noFiscalWidth: 40,
+    maxTextRun: 3,
+  }),
+});
+
+/** @param {PnpDialect | string | null | undefined} dialect */
+export function dialectRules(dialect) {
+  return dialect === "pnp" ? RULES.pnp : RULES.rigazsa;
 }

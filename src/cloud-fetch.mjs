@@ -30,6 +30,10 @@ export function createCloudFetch({
   const state = {
     /** Last time a request settled on its own (monotonic ms), or null. */
     lastAnswerAt: null,
+    /** Last time the cloud itself answered, with any status (monotonic ms),
+     *  or null. A failure that came back fast (no DNS, refused) moves
+     *  lastAnswerAt but not this: the status page reads it as "online". */
+    lastResponseAt: null,
     /** Requests this wrapper aborted. */
     timeouts: 0,
   };
@@ -54,6 +58,7 @@ export function createCloudFetch({
     try {
       const res = await fetchImpl(input, { ...init, signal: ctrl.signal });
       state.lastAnswerAt = now();
+      state.lastResponseAt = state.lastAnswerAt;
       return res;
     } catch (e) {
       if (timedOut) {

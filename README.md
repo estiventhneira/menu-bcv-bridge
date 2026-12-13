@@ -276,6 +276,7 @@ journalctl -u fujun-bridge -f   # follow logs
 | App shows `bridge desactualizado` / an old version on a printer | That PC is running an older binary. Builds ≥ 0.5.0 self-update within ~6 h of a release (see Self-update below); older ones don't: re-download from the table above, replace the file, and restart the service. The running version is also printed on the bridge's first log line. |
 | `lan: no se pudo abrir el puerto 7373 (EADDRINUSE)` | Another bridge process (or a second copy run by hand) already holds the port. End every `print-bridge` process and start one. Printing through the cloud keeps working either way. |
 | Impresoras page: «No responde desde este dispositivo» | The tablet can't reach the PC on port 7373: different network / guest WiFi with client isolation, or the Windows firewall. Re-run the installer as administrator (adds the rule), or allow it in *Firewall de Windows Defender → Permitir una aplicación*. Check from the tablet's browser: `http://<pc-ip>:7373/` must say «red local OK». |
+| «¿Está imprimiendo?» and nobody can read the console | 0.9.10+: open `http://127.0.0.1:7373/` on the bridge PC (see "Status page"). A browser error there means the bridge is closed, older than 0.9.10, in legacy mode, or on another `lan_port`. |
 | macOS: "cannot be opened because the developer cannot be verified" | `xattr -d com.apple.quarantine print-bridge-macos-arm64`, then run again. |
 
 ---
@@ -475,6 +476,50 @@ Firefox keep printing through the cloud.
   the binary on every profile (restaurant WiFi is usually "Public"); without
   it, accept Windows' "Permitir acceso" alert. Human check from any device on
   the network: `http://<pc-ip>:7373/` → «Fujun Print Bridge vX — red local OK».
+  (On the bridge PC itself that address shows the status page, 0.9.10.)
+
+## Status page (0.9.10)
+
+Up to 0.9.9 the bridge's only face was a minimized console scrolling
+developer logs. Open `http://127.0.0.1:7373/` in a browser **on the bridge
+PC** and it now says, in plain Spanish:
+
+- how it is doing: «Todo en orden», «Sin conexión con Andes Cocina», «Barra
+  no está imprimiendo», and «El bridge está cerrado» when the process is gone
+  (the page keeps polling and recovers on its own);
+- each printer: «Lista», «No responde», «No acepta la conexión», «Otro equipo
+  tiene su dirección IP», «Windows no la encuentra», «La imprime otra PC»,
+  with what to do, and **Imprimir prueba**: a test ticket straight to the
+  printer, no app, no cloud row, no internet. A test that prints ends the
+  printer's rest, so the tickets that waited go out;
+- the last 15 tickets of this run (kept in memory: a restart empties the
+  list) with time, printer and «Impreso» / «Falló» + why;
+- what waits for the internet (offline tickets queued or failed, unconfirmed
+  prints, operations of the tablets), and «Datos para soporte»: version,
+  label, LAN address, máquina fiscal, last watchdog restart.
+
+How it is built: `panel.mjs` decides every word (`buildPanelStatus`, pure,
+tested in `src/lib/printing/bridge-panel.test.ts`), `panel-page.mjs` is the
+one self-contained HTML document that draws it (no external files, old
+browsers in mind), `lan-server.mjs` serves `GET /`, `GET /panel/status`
+(polled every 3 s) and `POST /panel/test`, and `index.mjs` feeds the live
+state (`board` = the ticket list).
+
+- **Who sees it.** Only a browser on the bridge PC: the connection must come
+  from loopback AND name the bridge by `127.0.0.1` / `localhost` (the Host
+  check stops DNS rebinding). Every other device on the WiFi keeps getting
+  the one-line «red local OK» on `GET /` and 404 on `/panel/*`. The test
+  button also needs the page's own `Origin`, so another site open on the PC
+  can't print.
+- **Opening it.** `install.ps1` (from this version on) makes the «Print
+  Bridge» desktop shortcut pass `panel` to `run-bridge.bat`, which opens the
+  page (and still starts the bridge when it is closed); the installer also
+  opens it once at the end. PCs installed before keep their old wrapper: the
+  self-update brings the page, but there the address is typed by hand (or
+  the installer is run again). macOS / Linux: type the address.
+- **Needs** the LAN server: device mode (paired), `disable_lan_server` off.
+  With another `lan_port`, the page is on that port and the Windows shortcut
+  (which opens 7373) doesn't find it.
 
 ## Offline hub: order relay, store-and-forward, ticket archive (0.8.0)
 

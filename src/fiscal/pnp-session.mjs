@@ -48,10 +48,14 @@ export class PnpLinkClosedError extends Error {
 /**
  * @param {import("./hka-session.mjs").SerialLink} link
  * @param {{ log?: (...a: unknown[]) => void, timeouts?: Partial<typeof PNP_TIMEOUTS>,
- *   sleep?: (ms: number) => Promise<void>, maxWaitMs?: number, initialSeq?: number }} [opts]
+ *   sleep?: (ms: number) => Promise<void>, maxWaitMs?: number, initialSeq?: number,
+ *   dialect?: "rigazsa" | "pnp" }} [opts]
+ *   dialect: how the status words read (parseStatusN) — the saved model's;
+ *   a port not yet identified reads as the RIGAZSA
  */
 export function createPnpSession(link, opts = {}) {
   const log = opts.log ?? (() => {});
+  const dialect = opts.dialect === "pnp" ? "pnp" : "rigazsa";
   const t = { ...PNP_TIMEOUTS, ...(opts.timeouts ?? {}) };
   const maxWaitCap = opts.maxWaitMs ?? Infinity;
   const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -166,7 +170,7 @@ export function createPnpSession(link, opts = {}) {
     try {
       const r = await read(CMD.STATUS, ["N"], { attempts });
       if (!r.ok) return null;
-      return parseStatusN(r.fields);
+      return parseStatusN(r.fields, dialect);
     } catch (e) {
       if (e instanceof PnpLinkClosedError) throw e;
       return null;

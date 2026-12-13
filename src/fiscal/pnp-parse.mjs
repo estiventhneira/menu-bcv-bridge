@@ -76,7 +76,12 @@ export function rateBp(text) {
 
 // ── status ──────────────────────────────────────────────────────────────
 
-// Fiscal word bits (RIGAZSA Anexo B; PNP «Estado fiscal»).
+// Fiscal word bits. The RIGAZSA (Anexo B) and PNP's own machines (manual
+// v5.4, «Estado Fiscal») agree on 0, 1, 7 and 11–13 and differ on 2, 9 and
+// 10: the RIGAZSA's audit memory check, RTC check and audit memory full —
+// all faults — are «No utilizado» on a PNP machine, and a fiscalized one
+// answers 0600 (bits 9 and 10) on every reply. Read as the RIGAZSA's, that
+// made Quipao's idle machine «error crítico» (2026-12-04).
 const F_FM_ERROR = 1 << 0;
 const F_WORK_ERROR = 1 << 1;
 const F_AUDIT_ERROR = 1 << 2;
@@ -86,13 +91,22 @@ const F_AUDIT_FULL = 1 << 10;
 const F_Z_REQUIRED = 1 << 11;
 const F_FACTURA_OPEN = 1 << 12;
 const F_NF_OPEN = 1 << 13;
-const F_CRITICAL = F_FM_ERROR | F_WORK_ERROR | F_AUDIT_ERROR | F_FM_FULL | F_RTC_ERROR | F_AUDIT_FULL;
 
-// Printer word bits (RIGAZSA Anexo C; PNP «Estado de la impresora»).
+// Printer word bits: 2 fault, 3 offline, 14 no paper on both; 1 is the
+// RIGAZSA's cover (Anexo C) and unused on a PNP machine.
 const P_COVER_OPEN = 1 << 1;
 const P_ERROR = 1 << 2;
 const P_OFFLINE = 1 << 3;
 const P_NO_PAPER = 1 << 14;
+
+/** The status-word bits that mean a fault, per dialect (pnp-commands.mjs). */
+const FAULT_BITS = Object.freeze({
+  rigazsa: Object.freeze({
+    fiscal: F_FM_ERROR | F_WORK_ERROR | F_AUDIT_ERROR | F_FM_FULL | F_RTC_ERROR | F_AUDIT_FULL,
+    cover: P_COVER_OPEN,
+  }),
+  pnp: Object.freeze({ fiscal: F_FM_ERROR | F_WORK_ERROR | F_FM_FULL, cover: 0 }),
+});
 
 /**
  * @typedef {{
@@ -102,6 +116,7 @@ const P_NO_PAPER = 1 << 14;
  *   printer: number | null, fiscal: number | null,
  *   lastFactura: number | null, lastNoFiscal: number | null, zCounter: number | null,
  *   facturasToday: number | null, date: string | null, time: string | null,
+ *   raw: string[],
  * }} PnpStatus
  */
 
@@ -109,10 +124,15 @@ const P_NO_PAPER = 1 << 14;
  * The 0x38 'N' reply: status code, counters, clock.
  *   [printer, fiscal, lastSeq, code, lastCmd, AAMMDD, HHMMSS,
  *    facturas del periodo, DNF del periodo, última factura, último DNF, último Z]
+ * The code (field 4) is the same on both dialects; the status words are not
+ * (FAULT_BITS). Codes 10–14 are critical on both manuals («el byte más
+ * significativo» not 0, says PNP's).
  * @param {string[]} fields
+ * @param {"rigazsa" | "pnp" | string} [dialect]  the machine's (dialectOf)
  * @returns {PnpStatus}
  */
-export function parseStatusN(fields) {
+export function parseStatusN(fields, dialect = "rigazsa") {
+  const faults = dialect === "pnp" ? FAULT_BITS.pnp : FAULT_BITS.rigazsa;
   const words = statusWords(fields);
   const printer = words?.printer ?? null;
   const fiscal = words?.fiscal ?? null;
@@ -124,9 +144,9 @@ export function parseStatusN(fields) {
         ? "nonfiscal"
         : "none";
   const zRequired = code === "04" || code === "08" || (fiscal !== null && (fiscal & F_Z_REQUIRED) !== 0);
-  const critical = /^1[2-9]$|^[2-9]\d$/.test(code) || (fiscal !== null && (fiscal & F_CRITICAL) !== 0);
+  const critical = /^[1-9A-F][0-9A-F]$/.test(code) || (fiscal !== null && (fiscal & faults.fiscal) !== 0);
   const paperOut = printer !== null && (printer & P_NO_PAPER) !== 0;
-  const coverOpen = printer !== null && (printer & P_COVER_OPEN) !== 0;
+  const coverOpen = printer !== null && (printer & faults.cover) !== 0;
   const printerFault = printer !== null && (printer & (P_ERROR | P_OFFLINE)) !== 0;
 
   let error = null;
@@ -170,6 +190,9 @@ export function parseStatusN(fields) {
     zCounter: int(fields?.[11]),
     date: /^\d{6}$/.test(String(fields?.[5] ?? "").trim()) ? String(fields[5]).trim() : null,
     time: /^\d{6}$/.test(String(fields?.[6] ?? "").trim()) ? String(fields[6]).trim() : null,
+    // The probe reads the status before it knows the model, then re-reads
+    // these as the model's dialect.
+    raw: Array.isArray(fields) ? fields.slice() : [],
   };
 }
 
@@ -244,7 +267,55 @@ export function parseSubtotal(fields) {
   };
 }
 
-/** 0x45 reply: the number of the document just closed (RIGAZSA field 3). */
-export function parseCloseNumber(fields) {
-  return int(fields?.[2]);
+/**
+ * 0x38 'W' reply (PNP manual v5.4): the rates the machine was fiscalized
+ * with. [printer, fiscal, lastSeq, code, lastCmd, AAMMDD, HHMMSS, A, B, C]
+ * — A is the standard (general) rate.
+ * @returns {{ general: number, reduced: number | null, increased: number | null }}
+ */
+export function parseStatusRates(fields) {
+  const f = Array.isArray(fields) ? fields : [];
+  const general = rateBp(f[7]);
+  if (general === null || general <= 0 || general >= 10000) throw new Error("pnp: la máquina no informó la tasa general de IVA");
+  return { general, reduced: rateBp(f[8]), increased: rateBp(f[9]) };
+}
+
+/**
+ * 0x43 reply of a PNP-brand machine →  the same figures as parseSubtotal.
+ *   [printer, fiscal, —, —, exento, base A, tasa A, IVA A, base B, tasa B,
+ *    IVA B, base C, tasa C, IVA C, percibido, valor base, total factura]
+ * That is PNP's own simulator (desarrollospnp.com/sim, «C» answers
+ * 0:0:0:100:1600:16:0:800:0:0:3100:0:0:100:125 after the status words).
+ * The manual v5.4 table leaves out «base C», so its field 16 («Total
+ * Factura») is really the valor base: the items without IVA. Reading it as
+ * the total failed Quipao's first factura (2026-12-04: «máquina Bs 6979,79,
+ * cobro Bs 8096,56», exactly the cobro ÷ 1,16).
+ *
+ * So the total is what the machine accumulated, exento + base + IVA (as
+ * parseSubtotal does for the RIGAZSA), never a positional total: exento and
+ * rate A sit at the same place in both readings, and only they are ever
+ * sent. B, C and percibido count only in the 17-field reply.
+ */
+export function parsePnpSubtotal(fields) {
+  const f = Array.isArray(fields) ? fields : [];
+  const at = (i) => amountCents(f[i]) ?? 0;
+  const full = f.length >= 17;
+  const exempt = at(4);
+  const base = at(5) + (full ? at(8) + at(11) : 0);
+  const tax = at(7) + (full ? at(10) + at(13) + at(14) : 0);
+  return {
+    totalCents: exempt + base + tax,
+    baseCents: base,
+    taxCents: tax,
+    exemptCents: exempt,
+    /** The machine's own «total factura» field, for the diagnóstico only. */
+    machineTotalCents: full ? amountCents(f[16]) : null,
+    raw: f.slice(2),
+  };
+}
+
+/** 0x45 reply: the number of the document just closed (RIGAZSA field 3;
+ *  PNP field 4, after the facturas since the last Z). */
+export function parseCloseNumber(fields, dialect = "rigazsa") {
+  return int(fields?.[dialect === "pnp" ? 3 : 2]);
 }

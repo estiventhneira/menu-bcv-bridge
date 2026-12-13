@@ -15,6 +15,12 @@
 // Reporte X/Z. Faults per command byte: "error", "swallow" (never read),
 // "lost_reply" (ran, answer lost), and a crash after N frames (cable
 // pulled; reconnect() keeps the open document).
+//
+// dialect "pnp" (PNP's own machines, manual v5.4): no 0x17 / 0x4D / 0x44,
+// rates on 0x38 'W', close 'T' answering [.., facturas since Z, number,
+// NC counter, IGTF], the PNP 0x43 layout, at most 3 consecutive 0x41, a
+// plain 0x4A; powerCycle() cancels a document not yet closed («DOCUMENTO
+// CANCELADO», its number spent) and completes one past the close.
 
 import { BUSY, ETX, FS, STX, bcc, createPnpReader } from "./pnp-frame.mjs";
 import { assertAllowed } from "./pnp-commands.mjs";
@@ -33,7 +39,10 @@ function divRound(a, b) {
  *   lastFactura?: number, lastNotaCredito?: number, lastNoFiscal?: number, zCounter?: number,
  *   printDelayMs?: number, latencyMs?: number, zRequired?: boolean,
  *   amountFormat?: "cents" | "decimal", statusOnReads?: boolean,
- *   dialect?: "rigazsa" | "pnp", acceptsReportZ?: boolean, taxSemantics?: "excluded" | "included" }} [opts]
+ *   dialect?: "rigazsa" | "pnp", acceptsReportZ?: boolean, taxSemantics?: "excluded" | "included",
+ *   itemFieldCount?: 5 | 8, statusRates?: boolean }} [opts]
+ *   itemFieldCount: the only 0x42 form it takes (default: both)
+ *   statusRates false: a "pnp" machine whose firmware has no 0x38 'W'
  *   taxSemantics "included": the machine reads item amounts as IVA-inclusive
  *   (what the manuals say it does NOT do) — proves the 0x43 check cancels
  *   dialect "pnp": no 0x17 / 0x4D (a PNP-brand machine)
@@ -61,6 +70,8 @@ export function createPnpSimulator(opts = {}) {
     /** @type {Uint8Array | null} */
     lastReply: null,
     busyUntil: 0,
+    /** Consecutive 0x41 lines in the open document. */
+    textRun: 0,
   };
   const dialect = opts.dialect ?? "rigazsa";
   const amountFormat = opts.amountFormat ?? "cents";
@@ -85,7 +96,10 @@ export function createPnpSimulator(opts = {}) {
     amountFormat === "decimal" ? `${Math.trunc(cents / 100)}.${pad(Math.abs(cents) % 100, 2)}` : String(Math.trunc(cents));
 
   function fiscalWord() {
-    let w = 0;
+    // A fiscalized PNP-brand machine sets bits 9 and 10 («No utilizado» in
+    // its manual) on every reply: Quipao's answered 0600 idle (2026-12-04).
+    // On the RIGAZSA those two bits are faults.
+    let w = dialect === "pnp" ? 0x0600 : 0;
     if (state.zRequired) w |= 1 << 11;
     if (state.doc) w |= 1 << 12;
     if (state.nfOpen) w |= 1 << 13;
@@ -137,6 +151,10 @@ export function createPnpSimulator(opts = {}) {
           return ok(...common, "1", "1", pad(state.counters.factura, 8), pad(state.counters.dnf, 8), pad(state.counters.z, 4));
         }
         if (f[0] === "T") return ok(...common, pad(state.counters.nc, 8));
+        if (f[0] === "W" && dialect === "pnp") {
+          if (opts.statusRates === false) return err(191);
+          return ok(...common, pad(state.rates.general, 4), pad(state.rates.reduced, 4), pad(state.rates.increased, 4));
+        }
         return ok(...common, "0");
       }
       case 0x80:
@@ -170,20 +188,25 @@ export function createPnpSimulator(opts = {}) {
         if (credit) state.counters.nc++;
         else state.counters.factura++;
         state.doc = { kind: credit ? "nota_credito" : "factura", base: 0, exempt: 0, items: 0, partial: false, header: f.slice(0, 2) };
+        state.textRun = 0;
         paper.push(credit ? `NOTA DE CREDITO ${state.counters.nc}` : `FACTURA ${state.counters.factura}`);
         return ok();
       }
       case 0x41:
         if (!docOpen) return err(33);
-        if (f[0].length > (state.doc.partial ? 48 : 19)) return err(1);
+        if (f[0].length > (dialect === "pnp" ? 40 : state.doc.partial ? 48 : 19)) return err(1);
+        if (dialect === "pnp" && state.textRun >= 3) return err(111);
+        state.textRun++;
         paper.push(f[0]);
         return ok();
       case 0x42: {
         if (!docOpen || state.doc.partial) return err(33);
         if (f[0].length > 19 || !/^\d+$/.test(f[1] ?? "") || !/^\d+$/.test(f[2] ?? "")) return err(1);
+        if (opts.itemFieldCount && f.length !== opts.itemFieldCount) return err(1);
         const rate = f[3];
-        const exempt = rate === "E";
-        if (!exempt && Number(rate) !== state.rates.general) return err(4);
+        const exempt = rate === "E" && dialect !== "pnp";
+        if (!exempt && Number(rate) !== state.rates.general) return err(dialect === "pnp" ? 121 : 4);
+        state.textRun = 0;
         const line = Number(divRound(BigInt(f[2]) * BigInt(f[1]), 1000n));
         if (exempt) state.doc.exempt += line;
         else state.doc.base += line;
@@ -195,9 +218,15 @@ export function createPnpSimulator(opts = {}) {
         if (!docOpen) return err(33);
         const t = totals();
         const z = amount(0);
+        if (dialect === "pnp") {
+          // [—, —, exento, base A, tasa A, IVA A, base B, tasa B, IVA B, base C, tasa C, IVA C, percibido, valor base, total]
+          // — PNP's own simulator (the manual's table drops base C).
+          return ok(z, z, amount(t.exempt), amount(t.base), pad(state.rates.general, 4), amount(t.tax), z, "0800", z, z, "3100", z, z, amount(t.base + t.exempt), amount(t.total));
+        }
         return ok(amount(t.exempt), z, z, "0800", z, amount(t.base), pad(state.rates.general, 4), amount(t.tax), z, "3100", z, z, z, z, z, z, z, z, z, z, z, z);
       }
       case 0x44:
+        if (dialect === "pnp") return err(191); // not in the PNP manual
         if (!docOpen || state.doc.partial) return err(33);
         paper.push(state.doc.kind === "nota_credito" ? "NOTA DE CREDITO ANULADA" : "FACTURA ANULADA");
         state.doc = null;
@@ -205,15 +234,18 @@ export function createPnpSimulator(opts = {}) {
       case 0x45: {
         if (!docOpen) return err(33);
         if (state.doc.items === 0) return err(33);
+        state.textRun = 0;
         if (f[0] === "A") {
           state.doc.partial = true;
           paper.push(`TOTAL ${totals().total}`);
           return ok();
         }
+        if (f[0] !== (dialect === "pnp" ? "T" : "E")) return err(1);
         if (!state.doc.partial) paper.push(`TOTAL ${totals().total}`);
         const number = state.doc.kind === "nota_credito" ? state.counters.nc : state.counters.factura;
         paper.push("MH");
         state.doc = null;
+        if (dialect === "pnp") return ok("1", pad(state.counters.factura, 8), pad(state.counters.nc, 8), "0");
         return ok(pad(number, 8));
       }
       case 0x48:
@@ -229,7 +261,7 @@ export function createPnpSimulator(opts = {}) {
       case 0x4a:
         if (!state.nfOpen) return err(33);
         // The real RIGAZSA refuses the close without its 'E' (ERROR 01).
-        if (f[0] !== "E") return err(1);
+        if (f[0] !== "E" && dialect !== "pnp") return err(1);
         state.nfOpen = false;
         return ok();
       case 0x39:
@@ -350,6 +382,17 @@ export function createPnpSimulator(opts = {}) {
     },
     reloadPaper() {
       state.paperOut = false;
+    },
+    /** Turn it off and on (PNP manual): a document not yet closed is
+     *  cancelled, its number spent; one past the close is completed. */
+    powerCycle() {
+      if (state.doc) {
+        if (state.doc.partial) paper.push("MH");
+        else paper.push("** INTERRUPCION ELECTRICA **", "DOCUMENTO CANCELADO");
+        state.doc = null;
+      }
+      state.nfOpen = false;
+      state.textRun = 0;
     },
     totals,
   };

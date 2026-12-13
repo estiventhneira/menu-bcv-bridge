@@ -102,7 +102,7 @@ export function createFiscalHost(deps) {
   function runtimeFor(m) {
     let rt = runtimes.get(m.registro);
     if (!rt) {
-      rt = { queue: Promise.resolve(), session: null, port: m.port, protocol: null, idleTimer: null, last: null, busy: false };
+      rt = { queue: Promise.resolve(), session: null, port: m.port, protocol: null, dialect: null, idleTimer: null, last: null, busy: false };
       runtimes.set(m.registro, rt);
     }
     return rt;
@@ -127,13 +127,20 @@ export function createFiscalHost(deps) {
 
   async function ensureSession(m, rt) {
     const protocol = protocolOf(m.protocol);
-    if (rt.session && !rt.session.closed && rt.port === m.port && rt.protocol === protocol) return rt.session;
+    // The saved model picks the PNP dialect, and with it how the session
+    // reads the status words.
+    const driver = driverFor(protocol, m.model);
+    const dialect = driver.dialect ?? null;
+    if (rt.session && !rt.session.closed && rt.port === m.port && rt.protocol === protocol && rt.dialect === dialect) {
+      return rt.session;
+    }
     if (rt.session) await closeSession(rt);
     rt.port = m.port;
     rt.protocol = protocol;
+    rt.dialect = dialect;
     // Each protocol has its own line settings: the port opens for one.
     const link = await deps.openLink(m.port, { protocol });
-    rt.session = driverFor(protocol).createSession(link, { log, ...(deps.sessionOptions ?? {}) });
+    rt.session = driver.createSession(link, { log, ...(deps.sessionOptions ?? {}) });
     return rt.session;
   }
 
@@ -155,7 +162,7 @@ export function createFiscalHost(deps) {
         return { portError: rt.last.message };
       }
       try {
-        return await fn(session, driverFor(m.protocol));
+        return await fn(session, driverFor(m.protocol, m.model));
       } catch (e) {
         // A link that died mid-conversation: drop it, the next run reopens.
         if (session.closed) await closeSession(rt);
@@ -274,7 +281,7 @@ export function createFiscalHost(deps) {
   // ── recovery ────────────────────────────────────────────────────────
 
   async function recoverOn(session, m) {
-    const driver = driverFor(m.protocol);
+    const driver = driverFor(m.protocol, m.model);
     for (const rec of journal.inFlight()) {
       if (rec.registro !== m.registro || rec.r !== m.restaurant_id) continue;
       if (rec.state === "accepted") {

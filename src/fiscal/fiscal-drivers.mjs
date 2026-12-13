@@ -2,11 +2,13 @@
 // connection) speaks, behind one interface the host uses:
 //
 //   hka  The Factory HKA family (ACLAS PP9-PLUS) — 9600 8E1
-//   pnp  The Desarrollos PNP family (NetSoft RIGAZSA) — 9600 8N1
+//   pnp  The Desarrollos PNP family — 9600 8N1: the NetSoft RIGAZSA, and
+//        PNP's own machines (PF220A, PF300A, PFT88A…), a dialect of it
 //
 // A saved machine carries its protocol (`fiscal_machines[].protocol`;
-// absent = "hka", every machine saved before 2026-12). «Probar» on a new
-// port tries HKA first, then PNP, each with its own line settings.
+// absent = "hka", every machine saved before 2026-12) and its model, which
+// picks the PNP dialect ("PNP" → pnp, else rigazsa). «Probar» on a new port
+// tries HKA first, then PNP, each with its own line settings.
 
 import { createHkaSession } from "./hka-session.mjs";
 import {
@@ -19,6 +21,7 @@ import {
 } from "./hka-invoice.mjs";
 import { parseS1 } from "./hka-parse.mjs";
 import { createPnpSession } from "./pnp-session.mjs";
+import { dialectOf } from "./pnp-commands.mjs";
 import { parseSerial } from "./pnp-parse.mjs";
 import {
   pnpModel,
@@ -120,70 +123,84 @@ const HKA = {
 const dmy = (d) => (d ? `${d.slice(4, 6)}/${d.slice(2, 4)}/20${d.slice(0, 2)}` : "");
 const hm = (t) => (t ? `${t.slice(0, 2)}:${t.slice(2, 4)}` : "");
 
-const PNP = {
-  protocol: "pnp",
-  createSession: createPnpSession,
-  runInvoice: pnpRun,
-  recoverInvoice: pnpRecover,
-  printNoFiscal: pnpNoFiscal,
-  printReportX: pnpReportX,
-  async probe(session) {
-    const r = await probePnp(session);
-    if (!r.ok) return r;
-    const rates = r.rates
-      ? [
-          { type: 2, bp: r.rates.general },
-          ...(r.rates.reduced ? [{ type: 2, bp: r.rates.reduced }] : []),
-          ...(r.rates.increased ? [{ type: 2, bp: r.rates.increased }] : []),
-        ]
-      : [];
-    return {
-      ok: true,
-      identity: {
-        protocol: "pnp",
-        model: r.model,
-        modelName: modelName("pnp", r.model),
-        modelSupported: modelSupported("pnp", r.model),
-        firmware: r.firmware?.version ?? null,
-        country: "VE",
-        registro: r.serial.registro,
-        rif: r.serial.rif,
-        lastFactura: r.status.lastFactura ?? 0,
-        lastNotaCredito: r.lastNotaCredito ?? 0,
-        lastNoFiscal: r.status.lastNoFiscal ?? 0,
-        zCounter: r.status.zCounter ?? 0,
-        fmReportCounter: 0,
-        date: dmy(r.status.date),
-        time: hm(r.status.time),
-        mode: r.serial.rif ? "fiscal" : "training",
-        ready: r.status.ready,
-        statusMessage: r.status.message,
-        flags: {},
-        rates,
-        igtf: null,
-      },
-    };
-  },
-  async liveStatus(session) {
-    const st = await session.status();
-    if (!st) return null;
-    return {
-      ok: st.ready,
-      sts: st,
-      error: st.ready ? null : st.error ?? (st.docOpen !== "none" ? "document_open" : "not_ready"),
-      message: st.message ?? (st.docOpen !== "none" ? "La máquina fiscal tiene un documento abierto." : null),
-      ...(Number.isSafeInteger(st.lastFactura) ? { lastFactura: st.lastFactura } : {}),
-      ...(Number.isSafeInteger(st.zCounter) ? { zCounter: st.zCounter } : {}),
-    };
-  },
-  async registro(session) {
-    const r = await session.read(0x80, [], { attempts: 1 });
-    if (!r.ok) throw new Error(r.error?.text ?? "ERROR");
-    return parseSerial(r.fields).registro;
-  },
-};
+/** The PNP driver for one dialect ("rigazsa" | "pnp"). The probe is the
+ *  same for both: it is what tells them apart. */
+function pnpDriver(dialect) {
+  return {
+    protocol: "pnp",
+    dialect,
+    // The status words mean different things per dialect (pnp-parse.mjs).
+    createSession: (link, opts = {}) => createPnpSession(link, { ...opts, dialect }),
+    runInvoice: (session, plan, hooks = {}) => pnpRun(session, plan, { ...hooks, dialect }),
+    recoverInvoice: (session, rec) => pnpRecover(session, rec, { dialect }),
+    printNoFiscal: (session, lines) => pnpNoFiscal(session, lines, { dialect }),
+    printReportX: (session) => pnpReportX(session, { dialect }),
+    async probe(session) {
+      const r = await probePnp(session);
+      if (!r.ok) return r;
+      const rates = r.rates
+        ? [
+            { type: 2, bp: r.rates.general },
+            ...(r.rates.reduced ? [{ type: 2, bp: r.rates.reduced }] : []),
+            ...(r.rates.increased ? [{ type: 2, bp: r.rates.increased }] : []),
+          ]
+        : [];
+      return {
+        ok: true,
+        identity: {
+          protocol: "pnp",
+          model: r.model,
+          modelName: modelName("pnp", r.model),
+          modelSupported: modelSupported("pnp", r.model),
+          firmware: r.firmware?.version ?? null,
+          country: "VE",
+          registro: r.serial.registro,
+          rif: r.serial.rif,
+          lastFactura: r.status.lastFactura ?? 0,
+          lastNotaCredito: r.lastNotaCredito ?? 0,
+          lastNoFiscal: r.status.lastNoFiscal ?? 0,
+          zCounter: r.status.zCounter ?? 0,
+          fmReportCounter: 0,
+          date: dmy(r.status.date),
+          time: hm(r.status.time),
+          mode: r.serial.rif ? "fiscal" : "training",
+          ready: r.status.ready,
+          statusMessage: r.status.message,
+          flags: {},
+          rates,
+          igtf: null,
+        },
+      };
+    },
+    async liveStatus(session) {
+      const st = await session.status();
+      if (!st) return null;
+      return {
+        ok: st.ready,
+        sts: st,
+        error: st.ready ? null : st.error ?? (st.docOpen !== "none" ? "document_open" : "not_ready"),
+        message: st.message ?? (st.docOpen !== "none" ? "La máquina fiscal tiene un documento abierto." : null),
+        ...(Number.isSafeInteger(st.lastFactura) ? { lastFactura: st.lastFactura } : {}),
+        ...(Number.isSafeInteger(st.zCounter) ? { zCounter: st.zCounter } : {}),
+      };
+    },
+    async registro(session) {
+      const r = await session.read(0x80, [], { attempts: 1 });
+      if (!r.ok) throw new Error(r.error?.text ?? "ERROR");
+      return parseSerial(r.fields).registro;
+    },
+  };
+}
 
-/** @param {unknown} protocol */
-export function driverFor(protocol) {
-  return protocolOf(protocol) === "pnp" ? PNP : HKA;
+const PNP_RIGAZSA = pnpDriver("rigazsa");
+const PNP_BRAND = pnpDriver("pnp");
+
+/**
+ * @param {unknown} protocol
+ * @param {unknown} [model]  the saved machine's model: "PNP" speaks the
+ *   PNP-brand dialect; anything else on the pnp protocol, the RIGAZSA's.
+ */
+export function driverFor(protocol, model) {
+  if (protocolOf(protocol) !== "pnp") return HKA;
+  return dialectOf(model) === "pnp" ? PNP_BRAND : PNP_RIGAZSA;
 }
