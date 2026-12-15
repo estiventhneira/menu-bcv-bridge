@@ -8,7 +8,8 @@
 //
 // Sequence:
 //   status (idle, counters) → 0x80 serial + RIF → 0x4D IVA rates
-//   → [journal: body] → 0x40 open → 0x41 comment lines → 0x41/0x42 items
+//   → [journal: body] → 0x40 open (razón social, RIF) → 0x41 the buyer's
+//     address, then the comment lines → 0x41/0x42 items
 //   → 0x43 subtotal: the machine's total must match the plan's
 //   → [journal: paying] → 0x45 'A' + 0x41 footer lines → 0x45 'E'
 //   → status idle → the counter moved by exactly one.
@@ -46,10 +47,12 @@ import {
   PARTIAL_CLOSE,
   REPORT_X,
   reportVariants,
+  addressCommands,
   commentCommands,
   dialectOf,
   dialectRules,
   footerCommands,
+  headerTextCommands,
   itemCommands,
   limitTextRuns,
   noFiscalCommands,
@@ -282,19 +285,26 @@ async function runDocument(session, plan, doc, hooks, rules) {
   let footer;
   try {
     lines = pnpLines(plan.items, plan.total_cents, bp);
+    const items = lines.lines.map((l) =>
+      itemCommands({
+        description: l.description,
+        qtyMilli: l.qtyMilli,
+        priceCents: l.priceCents,
+        tax: l.exempt ? "E" : rateField(bp),
+        fields: rules.itemFields,
+      }),
+    );
     body = limitTextRuns(
       [
         openCommand(plan.customer, doc === "nota_credito" ? plan.credit : null),
-        ...(doc === "factura" ? (plan.comments ?? []).flatMap((c) => commentCommands(c)) : []),
-        ...lines.lines.flatMap((l) =>
-          itemCommands({
-            description: l.description,
-            qtyMilli: l.qtyMilli,
-            priceCents: l.priceCents,
-            tax: l.exempt ? "E" : rateField(bp),
-            fields: rules.itemFields,
-          }),
+        // The buyer's address (0x40 has no field for it), then the comment.
+        ...headerTextCommands(
+          addressCommands(plan.customer, rules),
+          doc === "factura" ? (plan.comments ?? []).flatMap((c) => commentCommands(c)) : [],
+          items[0] ?? [],
+          rules.maxTextRun,
         ),
+        ...items.flat(),
       ],
       rules.maxTextRun,
     );
@@ -320,11 +330,20 @@ async function runDocument(session, plan, doc, hooks, rules) {
   }
 
   // 2. Document body.
+  let skipOptional = false;
   for (const c of body) {
+    if (c.optional && skipOptional) continue;
     const r = await send(session, c);
     if (!isOk(r)) {
       const f = failure(r);
       if (f.detail) log(`fiscal: 0x${c.cmd.toString(16)} → ${f.detail}`);
+      // An address line the machine refused (ERROR: it did not print): the
+      // factura goes on without the rest of the address. No answer at all
+      // is still a failure — the line may have run.
+      if (c.optional && isErrorReply(r)) {
+        skipOptional = true;
+        continue;
+      }
       return abortBeforeClose(session, ctx, f.reason);
     }
   }

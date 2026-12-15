@@ -49,6 +49,13 @@ function isSwapNotice(p) {
   );
 }
 
+/** " #N" for «Número de reimpresión» — mirror of kitchen-ticket.ts. */
+function reprintNumberLabel(L, meta) {
+  const n = meta?.reprint_number;
+  if (L.numero_reimpresion !== true || !meta?.reprint) return "";
+  return typeof n === "number" && Number.isInteger(n) && n > 0 ? ` #${n}` : "";
+}
+
 function formatTime(iso) {
   try {
     const d = new Date(iso);
@@ -71,6 +78,21 @@ function formatMoney(amount, currency, usdSymbol = "$", group = true) {
 
 /** Caption under the signature line of a fiado receipt (0.6.9). */
 const SIGNATURE_LABEL = "Firma del cliente";
+/** Caption under the signature line of a cortesía receipt. */
+const CASHIER_SIGNATURE_LABEL = "Firma del cajero";
+
+/** "  En bolívares" — a vuelto-dividido row label (mirror of kitchen-ticket.ts). */
+function changePartLabel(currency, usdSymbol) {
+  const word =
+    currency === "VES"
+      ? "bolívares"
+      : currency === "COP"
+        ? "pesos"
+        : usdSymbol === "€"
+          ? "euros"
+          : "dólares";
+  return `  En ${word}`;
+}
 
 function centerIn(s, width) {
   if (s.length >= width) return s.slice(0, width);
@@ -416,9 +438,12 @@ export function renderKitchenTicket(p, cols = DEFAULT_COLS, settings = {}, opts 
   if (L.hora !== false) {
     esc.line(`Hora: ${formatTime(p.created_at)}`);
   }
-  // Reprint time (0.9.0) — mirror of kitchen-ticket.ts.
+  // Reprint time (0.9.0) + reprint number (0.9.11) — mirror of kitchen-ticket.ts.
+  const reprintNo = reprintNumberLabel(L, p.meta);
   if (L.hora_reimpresion === true && p.meta?.reprint && p.meta.reprinted_at) {
-    esc.line(`Reimpresión: ${formatTime(p.meta.reprinted_at)}`);
+    esc.line(`Reimpresión${reprintNo}: ${formatTime(p.meta.reprinted_at)}`);
+  } else if (reprintNo) {
+    esc.line(`Reimpresión${reprintNo}`);
   }
   // Reprinted by (0.9.1) — mirror of kitchen-ticket.ts.
   if (L.usuario_reimpresion === true && p.meta?.reprint && p.meta.reprinted_by) {
@@ -661,20 +686,38 @@ export function renderKitchenTicket(p, cols = DEFAULT_COLS, settings = {}, opts 
         const label = "Vuelto";
         const pad = Math.max(1, COLS - label.length - v.length);
         esc.line(label + " ".repeat(pad) + v);
+        // Vuelto dividido: what left the drawer in each currency.
+        for (const part of f.change_breakdown || []) {
+          const pv = formatMoney(part.amount, part.currency, usdSymbol);
+          const pl = changePartLabel(part.currency, usdSymbol);
+          esc.line(pl + " ".repeat(Math.max(1, COLS - pl.length - pv.length)) + pv);
+        }
       }
-      // Fiado (0.6.9): the customer signs the copy the restaurant keeps as
-      // proof of the debt. Mirrors src/lib/printing/templates/kitchen-ticket.ts.
-      const credits = f.payments.filter((pay) => pay.credit);
-      if (credits.length > 0) {
+      // A line to sign on the copy the restaurant keeps, the signer's name
+      // under the caption. Mirrors src/lib/printing/templates/kitchen-ticket.ts.
+      const signatureBlock = (caption, signer) => {
         esc.feed(2);
         esc.align("center");
         esc.line("_".repeat(Math.max(10, COLS - 8)));
-        esc.line(SIGNATURE_LABEL);
-        const signer = credits
-          .map((pay) => (pay.credit_customer_name || "").trim())
-          .find((n) => !!n);
+        esc.line(caption);
         if (signer) for (const ln of wrap(signer, COLS)) esc.line(ln);
         esc.align("left");
+      };
+      // Fiado (0.6.9): the customer signs as proof of the debt.
+      const credits = f.payments.filter((pay) => pay.credit);
+      if (credits.length > 0) {
+        signatureBlock(
+          SIGNATURE_LABEL,
+          credits.map((pay) => (pay.credit_customer_name || "").trim()).find((n) => !!n),
+        );
+      }
+      // Cortesía: the cajero signs for what was given away.
+      const courtesies = f.payments.filter((pay) => pay.courtesy);
+      if (courtesies.length > 0) {
+        signatureBlock(
+          CASHIER_SIGNATURE_LABEL,
+          courtesies.map((pay) => (pay.courtesy_signer_name || "").trim()).find((n) => !!n),
+        );
       }
       plain();
     }

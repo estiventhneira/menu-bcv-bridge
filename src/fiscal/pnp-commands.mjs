@@ -151,8 +151,9 @@ export function wrapWords(text, width, maxLines) {
 }
 
 /** `alt`: sent instead, once, only after the machine answered ERROR to
- *  this one (an ERROR reply means it didn't run).
- * @typedef {{ cmd: number, fields: string[], kind: "entry" | "print", alt?: PnpCommand }} PnpCommand */
+ *  this one (an ERROR reply means it didn't run). `optional`: a line the
+ *  document goes on without when the machine answers ERROR to it.
+ * @typedef {{ cmd: number, fields: string[], kind: "entry" | "print", alt?: PnpCommand, optional?: boolean }} PnpCommand */
 
 /** "dd/mm/yyyy" → "AAMMDD"; null when malformed. */
 export function creditDate(date) {
@@ -203,10 +204,58 @@ export function openCommand(customer, credit = null) {
   };
 }
 
-/** 0x41 lines for a comment (before the first item). */
+/** What the buyer's address reads after on the paper. No accent: the text
+ *  prints among the items, and the machine's code page is its own. */
+const ADDRESS_LABEL = "Direccion:";
+
+/**
+ * 0x41 lines for the buyer's address, right after the open. 0x40 has a
+ * field for the razón social and one for the RIF, none for the address
+ * (both manuals), so it can only go as fiscal text; until 2026-12-14 it
+ * went nowhere and these machines printed name and RIF alone (Sushi Koi).
+ *
+ * `optional`: when the machine refuses one of them (an ERROR reply: it did
+ * not print), the run leaves the rest of the address out and goes on — a
+ * factura is never cancelled over its address.
+ * @param {{ lines?: string[] } | null | undefined} customer
+ * @returns {PnpCommand[]}
+ */
+export function addressCommands(customer, rules = dialectRules("rigazsa")) {
+  const parts = (Array.isArray(customer?.lines) ? customer.lines : []).map((l) => fieldText(l, 120)).filter(Boolean);
+  if (parts.length === 0) return [];
+  return wrapWords(`${ADDRESS_LABEL} ${parts.join(" ")}`, rules.addressWidth, rules.addressLines).map((line) => ({
+    cmd: 0x41,
+    fields: [line],
+    kind: "entry",
+    optional: true,
+  }));
+}
+
+/**
+ * The text lines between the open and the first item: the address, then the
+ * comment. On a machine that caps consecutive text lines (`maxRun`, PNP: 3)
+ * the first item's own name lines keep their place, the address takes what
+ * is left (cut at the end) and the comment the rest (its last lines, as
+ * limitTextRuns keeps them).
+ * @param {PnpCommand[]} address
+ * @param {PnpCommand[]} comment
+ * @param {PnpCommand[]} firstItem  itemCommands() of the first line
+ * @param {number | null} maxRun
+ * @returns {PnpCommand[]}
+ */
+export function headerTextCommands(address, comment, firstItem, maxRun) {
+  if (!maxRun) return [...address, ...comment];
+  const room = Math.max(0, maxRun - firstItem.filter((c) => c.cmd === 0x41).length);
+  const kept = address.slice(0, room);
+  const left = room - kept.length;
+  return [...kept, ...(left > 0 ? comment.slice(-left) : [])];
+}
+
+/** 0x41 lines for a comment (before the first item).
+ * @returns {PnpCommand[]} */
 export function commentCommands(text) {
   const clean = fieldText(text, 80);
-  return wrapWords(clean, PNP_WIDTHS.textBetweenItems, 2).map((line) => ({ cmd: 0x41, fields: [line], kind: "entry" }));
+  return wrapWords(clean, PNP_WIDTHS.textBetweenItems, 2).map((line) => ({ cmd: 0x41, fields: [line], kind: /** @type {const} */ ("entry") }));
 }
 
 /**
@@ -349,8 +398,15 @@ const RULES = Object.freeze({
     footerWidth: PNP_WIDTHS.textAfterTotal,
     footerLines: 6,
     noFiscalWidth: PNP_WIDTHS.noFiscal,
-    /** Longest run of consecutive 0x41 lines (null: no limit we know of). */
+    /** Longest run of consecutive 0x41 lines the driver trims to (null:
+     *  none needed — see addressLines). */
     maxTextRun: null,
+    /** The buyer's address, as text lines before the first item: the
+     *  comment's width, and 6 lines so that with the comment (≤ 2) and the
+     *  first item's name (≤ 2) the run stays within the 10 consecutive
+     *  lines the manual allows. */
+    addressWidth: PNP_WIDTHS.textBetweenItems,
+    addressLines: 6,
   }),
   pnp: Object.freeze({
     dialect: "pnp",
@@ -366,6 +422,10 @@ const RULES = Object.freeze({
     footerLines: 3,
     noFiscalWidth: 40,
     maxTextRun: 3,
+    /** At most the whole run; headerTextCommands leaves the first item's
+     *  name its lines. */
+    addressWidth: 40,
+    addressLines: 3,
   }),
 });
 

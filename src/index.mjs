@@ -1164,6 +1164,9 @@ async function ticketReprint(claims, req) {
         reprinted_at: new Date().toISOString(),
         // 0.9.1: who asked for it now — never the archived copy's reprinter.
         reprinted_by: req.reprinted_by ?? undefined,
+        // The archived copy's «Número de reimpresión» is stale (the server
+        // counts reprints; the bridge can't), so this copy prints none.
+        reprint_number: undefined,
       },
     },
   };
