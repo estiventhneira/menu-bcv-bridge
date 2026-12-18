@@ -9,8 +9,9 @@
 // discounts ('D'/'P') — none is needed for a factura and each one changes
 // what the machine records or prints. 0x38 'S' (turns the auto-cutter off)
 // and 0x4D 'S' (prints the configuration) are refused too. The Reporte Z
-// (0x39 'Z') passes only with `allow.reportZ`, which only the app's direct
-// connection sets, from a dialog a person confirmed (as for the HKA family).
+// (0x39 'Z') passes only with `allow.reportZ`, which only printReportZ
+// (pnp-invoice.mjs) sets, for a request a person confirmed in the app (as
+// for the HKA family).
 //
 // Two dialects share the frames (dialectRules): the NetSoft RIGAZSA, and
 // Desarrollos PNP's own machines (PF220A, PF300A, PFT88A…, manual v5.4),

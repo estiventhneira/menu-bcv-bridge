@@ -42,6 +42,11 @@
 //   POST /lan/v1/fiscal/disconnect  { registro }
 //   POST /lan/v1/fiscal/test        { registro, lines? } — documento no fiscal
 //   POST /lan/v1/fiscal/report-x    { registro } — Reporte X
+//   POST /lan/v1/fiscal/report-z    { registro, key, resume? } — Reporte Z
+//                                   (0.9.12, hello lists "fiscal_z"): closes
+//                                   the fiscal day. `key` names the request;
+//                                   `resume` asks for its answer again and
+//                                   never prints
 //
 // 0.9.10 — status page (panel.mjs, panel-page.mjs). Answered only to a
 // browser on the bridge PC (loopback + a local Host); every other device
@@ -361,6 +366,19 @@ export function validateFiscalRegistro(body) {
   return { ok: true, req: { registro: body.registro, lines } };
 }
 
+/**
+ * 0.9.12 Reporte Z. `key` names the request, so a device that lost the
+ * answer can ask for it again (`resume`) without printing a second Z.
+ * @returns {{ ok: true, req: { registro: string, key: string, resume: boolean } } | { ok: false, error: string }}
+ */
+export function validateFiscalReportZ(body) {
+  if (!isPlainObject(body) || typeof body.registro !== "string" || !FISCAL_REGISTRO_RE.test(body.registro)) {
+    return { ok: false, error: "registro" };
+  }
+  if (typeof body.key !== "string" || !UUID_RE.test(body.key)) return { ok: false, error: "key" };
+  return { ok: true, req: { registro: body.registro, key: body.key, resume: body.resume === true } };
+}
+
 function bearer(req) {
   const h = req.headers.authorization;
   if (typeof h !== "string") return null;
@@ -387,6 +405,8 @@ const ROUTES_080 = {
   "/lan/v1/fiscal/disconnect": { dep: "fiscalDisconnect", validate: validateFiscalRegistro, field: "req" },
   "/lan/v1/fiscal/test": { dep: "fiscalTest", validate: validateFiscalRegistro, field: "req" },
   "/lan/v1/fiscal/report-x": { dep: "fiscalReportX", validate: validateFiscalRegistro, field: "req" },
+  // 0.9.12
+  "/lan/v1/fiscal/report-z": { dep: "fiscalReportZ", validate: validateFiscalReportZ, field: "req" },
 };
 
 /** @typedef {{ status: number, body: object }} Reply */
@@ -415,6 +435,7 @@ const ROUTES_080 = {
  *   fiscalDisconnect?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalTest?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalReportX?: (claims: object, req: object) => Promise<Reply> | Reply,
+ *   fiscalReportZ?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   panel?: {
  *     page: () => string,
  *     status: () => object,

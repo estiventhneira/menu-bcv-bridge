@@ -13,6 +13,9 @@
 //     key AND by order — two tablets can't invoice one order twice
 //   * recovery of jobs cut short (boot, before the next job, every 2 min)
 //   * probe / connect / test DNF / Reporte X for the settings screen
+//   * 0.9.12: Reporte Z (reportZ) — closes the machine's fiscal day. One
+//     run per machine answers every request for it, and a request is never
+//     run twice (see reportZ)
 //   * 0.9.6: notas de crédito (creditNote) — the same job machinery, held
 //     per factura instead of per order; a printed NC releases the factura's
 //     job so the order can be invoiced again
@@ -32,6 +35,11 @@ const RECOVERY_INTERVAL_MS = 2 * 60_000;
 /** How long an invoice request waits for the machine before answering
  *  in_progress (the device then polls /lan/v1/fiscal/job). */
 export const INVOICE_WAIT_MS = 25_000;
+
+/** After a Reporte Z printed, another one on the same machine is refused
+ *  for this long: a second device closing the same day would burn a Z of
+ *  the fiscal memory on an empty day. */
+export const Z_REPEAT_GUARD_MS = 2 * 60_000;
 
 const REGISTRO_RE = /^[A-Za-z0-9]{3,16}$/;
 
@@ -583,6 +591,66 @@ export function createFiscalHost(deps) {
     return r;
   }
 
+  // ── Reporte Z ───────────────────────────────────────────────────────
+
+  /** registro → the last Reporte Z asked of that machine:
+   *  { key, at, result (null while it runs), run } */
+  const zRuns = new Map();
+
+  /**
+   * Reporte Z: closes the machine's fiscal day, for good. Never sent twice
+   * for one request:
+   *   * while one runs, every request for that machine gets that run's answer
+   *   * the same `key` again (its answer was lost on the way) gets the answer
+   *     that run had, whatever it was
+   *   * `resume` never starts one: a device that lost the answer asks with
+   *     it, and a host that doesn't know the key (it restarted) says so
+   *     instead of printing a second Z
+   *   * another request within Z_REPEAT_GUARD_MS of a printed Z is refused
+   * @param {string} restaurantId
+   * @param {string} registro
+   * @param {{ key?: string | null, resume?: boolean }} [opts]
+   * @returns {Promise<{ ok: true, zNumber: number | null } | { ok: false, error: string, message?: string }>}
+   */
+  function reportZ(restaurantId, registro, opts = {}) {
+    const key = typeof opts.key === "string" && opts.key ? opts.key : null;
+    const m = findMachine(restaurantId, registro);
+    if (!m) return Promise.resolve({ ok: false, error: "unknown_machine" });
+    const last = zRuns.get(m.registro);
+    if (last && (!last.result || (key !== null && last.key === key))) return last.run;
+    if (opts.resume === true) {
+      return Promise.resolve({
+        ok: false,
+        error: "unknown_run",
+        message: "No se pudo confirmar el Reporte Z. Revisa si la máquina lo imprimió antes de repetirlo.",
+      });
+    }
+    if (last?.result?.ok && now() - last.at < Z_REPEAT_GUARD_MS) {
+      const n = last.result.zNumber;
+      return Promise.resolve({
+        ok: false,
+        error: "z_just_printed",
+        message: `Esta máquina acaba de sacar su Reporte Z${n != null ? ` Nº ${n}` : ""}. El día fiscal ya está cerrado.`,
+      });
+    }
+    const entry = { key, at: now(), result: null, run: null };
+    entry.run = safeOp(restaurantId, registro, (s, d) => d.printReportZ(s))
+      .catch((e) => ({
+        // The link died mid-conversation: the Z may be on paper.
+        ok: false,
+        error: "link",
+        message: `Se perdió la conexión con la máquina durante el Reporte Z (${e.message}). Revisa si lo imprimió antes de repetirlo.`,
+      }))
+      .then((r) => {
+        entry.result = r;
+        entry.at = now();
+        log(`fiscal: Reporte Z en ${m.registro} → ${r.ok ? `impreso${r.zNumber != null ? ` (Z ${r.zNumber})` : ""}` : `no confirmado [${r.error}]`}`);
+        return r;
+      });
+    zRuns.set(m.registro, entry);
+    return entry.run;
+  }
+
   const recoveryTimer =
     recoveryIntervalMs > 0
       ? setInterval(() => {
@@ -613,13 +681,7 @@ export function createFiscalHost(deps) {
     ack: (restaurantId, jobKeys) => journal.markRecorded(restaurantId, jobKeys),
     test: (restaurantId, registro, lines) => safeOp(restaurantId, registro, (s, d) => d.printNoFiscal(s, lines)),
     reportX: (restaurantId, registro) => safeOp(restaurantId, registro, (s, d) => d.printReportX(s)),
-    /**
-     * `fn(session, driver)` alone on the machine, after recovering what was
-     * cut short. No bridge route calls it: it is how the app's direct
-     * connection runs its own operations (Reporte Z) on the same queue as
-     * the facturas.
-     */
-    run: (restaurantId, registro, fn) => safeOp(restaurantId, registro, fn),
+    reportZ,
     recover,
     async close() {
       if (recoveryTimer) clearInterval(recoveryTimer);

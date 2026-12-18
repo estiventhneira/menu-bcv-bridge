@@ -992,7 +992,8 @@ function lanHello(claims) {
   if (archive) features.push("archive");
   // 0.9.6: "fiscal_nc" = this bridge prints notas de crédito;
   // "fiscal_exempt" = it prints exento lines (the propina, v 3 plans).
-  if (fiscalHost) features.push("fiscal", "fiscal_nc", "fiscal_exempt");
+  // 0.9.12: "fiscal_z" = it takes the Reporte Z (/lan/v1/fiscal/report-z).
+  if (fiscalHost) features.push("fiscal", "fiscal_nc", "fiscal_exempt", "fiscal_z");
   return {
     device_id: DEVICE_ID,
     now: new Date().toISOString(),
@@ -1294,6 +1295,19 @@ async function fiscalReportX(claims, req) {
   return { status: 200, body: await fiscalHost.reportX(claims.r, req.registro) };
 }
 
+/**
+ * 0.9.12: Reporte Z — closes the machine's fiscal day, for good. The same
+ * scope as the Reporte X (whoever cobra closes the day; the founder's call,
+ * 2026-12-18). The app only sends it from a dialog where the person ticked
+ * «Entiendo que cierra el día fiscal»; the host never runs one request twice.
+ */
+async function fiscalReportZ(claims, req) {
+  if (!fiscalHost) return NOT_FOUND;
+  if (!hasFiscalScope(claims, "fiscal_report")) return SCOPE_REFUSED;
+  log(`fiscal: Reporte Z en ${req.registro} (${req.resume ? "consulta" : "pedido"} por ${claims.u})`);
+  return { status: 200, body: await fiscalHost.reportZ(claims.r, req.registro, { key: req.key, resume: req.resume }) };
+}
+
 // ── Status page (0.9.10, panel.mjs) ──────────────────────────────────────
 
 /** What the page at http://127.0.0.1:<port>/ shows right now. */
@@ -1419,6 +1433,7 @@ async function startLanServer() {
           fiscalDisconnect,
           fiscalTest,
           fiscalReportX,
+          fiscalReportZ,
         }
       : {}),
     panel: {

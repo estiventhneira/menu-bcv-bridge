@@ -46,6 +46,7 @@ import {
   CMD,
   PARTIAL_CLOSE,
   REPORT_X,
+  REPORT_Z,
   reportVariants,
   addressCommands,
   commentCommands,
@@ -640,4 +641,44 @@ export async function printReportX(session, opts = {}) {
   if (!isOk(r)) return { ok: false, error: failure(r).reason, message: "La máquina rechazó el Reporte X." };
   await session.waitIdle({ maxMs: 60_000, stopOnOpenDocument: false });
   return { ok: true };
+}
+
+// ── Reporte Z (closes the fiscal day: never on a test unit) ─────────────
+
+const Z_DOCUMENT_OPEN = "La máquina fiscal tiene un documento abierto. Ciérralo antes de sacar el Reporte Z.";
+/** The Z went out and its end is unknown: it may be on paper. */
+const Z_UNCONFIRMED = "La máquina no confirmó el Reporte Z. Revisa si lo imprimió antes de repetirlo.";
+
+/**
+ * Reporte Z: closes the fiscal day, for good. A machine that demands one
+ * (24 h since the day's first factura: status 04) accepts it although it
+ * refuses every other document. The one place that passes `reportZ`; the
+ * other form of the command goes only after an ERROR reply (nothing ran).
+ * (0.9.12; until then only the app's direct connection had it.)
+ * @param {{ dialect?: string }} [opts]
+ * @returns {Promise<{ ok: true, zNumber: number | null } | { ok: false, error: string, message: string }>}
+ */
+export async function printReportZ(session, opts = {}) {
+  const st = await idleClosingNoFiscal(session, 15_000, dialectRules(opts.dialect));
+  if (!st) return { ok: false, error: "no_response", message: MESSAGES.no_response };
+  if (st.docOpen !== "none") return { ok: false, error: "document_open", message: Z_DOCUMENT_OPEN };
+  if (!st.ready && !st.zRequired) {
+    return { ok: false, error: st.error ?? "not_ready", message: st.message ?? "La máquina fiscal no está lista." };
+  }
+  const before = st.zCounter ?? null;
+  let r = "timeout";
+  for (const c of reportVariants(REPORT_Z)) {
+    r = await session.command(c, { reportZ: true });
+    // An ERROR reply means it didn't run: the other form is safe to try.
+    if (!isErrorReply(r)) break;
+  }
+  const replied = !!r && typeof r === "object";
+  if (replied && !r.ok) return { ok: false, error: "nak", message: "La máquina rechazó el Reporte Z." };
+  const idle = await session.waitIdle({ maxMs: 120_000, stopOnOpenDocument: false });
+  if (!idle?.ready) return { ok: false, error: replied ? "not_idle" : "timeout", message: Z_UNCONFIRMED };
+  const after = idle.zCounter ?? null;
+  if (!replied && before !== null && after === before) {
+    return { ok: false, error: "timeout", message: "La máquina no imprimió el Reporte Z." };
+  }
+  return { ok: true, zNumber: after };
 }

@@ -28,6 +28,7 @@ import {
   CANCEL,
   CLOSE,
   REPORT_X,
+  REPORT_Z,
   SUBTOTAL,
   commentCommand,
   creditHeaderCommands,
@@ -607,4 +608,52 @@ export async function printReportX(session) {
   if (r !== "ack") return { ok: false, error: r, message: "La máquina rechazó el Reporte X." };
   await session.waitIdle({ maxMs: 60_000, stopOnOpenDocument: false });
   return { ok: true };
+}
+
+// ── Reporte Z (closes the fiscal day: never on a test unit) ─────────────
+
+const Z_DOCUMENT_OPEN = "La máquina fiscal tiene un documento abierto. Ciérralo antes de sacar el Reporte Z.";
+/** The Z went out and its end is unknown: it may be on paper. */
+const Z_UNCONFIRMED = "La máquina no confirmó el Reporte Z. Revisa si lo imprimió antes de repetirlo.";
+
+/**
+ * Reporte Z: closes the fiscal day. It is written to the machine's fiscal
+ * memory and the daily counters restart; it cannot be undone. The one
+ * place that sends I0Z, and the command goes out ONCE: an answer that never
+ * came is waited out and read from the Z counter, never retried.
+ * (0.9.12; until then only the app's direct connection had it.)
+ * @returns {Promise<{ ok: true, zNumber: number | null } | { ok: false, error: string, message: string }>}
+ */
+export async function printReportZ(session) {
+  const st = await idleClosingNoFiscal(session, 15_000);
+  if (!st) return { ok: false, error: "no_response", message: MESSAGES.no_response };
+  if (st.docOpen !== "none") return { ok: false, error: "document_open", message: Z_DOCUMENT_OPEN };
+  if (!st.ready) {
+    return { ok: false, error: st.error ?? "not_ready", message: st.message ?? "La máquina fiscal no está lista." };
+  }
+
+  let before = null;
+  try {
+    before = (await readS1(session)).zCounter;
+  } catch {
+    // The counter is only for the message.
+  }
+
+  const r = await session.command(REPORT_Z, "print", { reportZ: true });
+  if (r === "nak") return { ok: false, error: "nak", message: "La máquina rechazó el Reporte Z." };
+  // No answer can still mean it is printing: wait it out either way. The
+  // machine then prints its transmission ticket and holds commands a while.
+  const idle = await session.waitIdle({ maxMs: 120_000, stopOnOpenDocument: false });
+  if (!idle?.ready) return { ok: false, error: r === "ack" ? "not_idle" : "timeout", message: Z_UNCONFIRMED };
+  let zNumber = null;
+  try {
+    const after = (await readS1(session)).zCounter;
+    zNumber = after;
+    if (r !== "ack" && before !== null && after === before) {
+      return { ok: false, error: "timeout", message: "La máquina no imprimió el Reporte Z." };
+    }
+  } catch {
+    // Printed, counter unread.
+  }
+  return { ok: true, zNumber };
 }

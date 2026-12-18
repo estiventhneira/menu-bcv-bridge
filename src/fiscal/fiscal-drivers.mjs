@@ -15,6 +15,7 @@ import {
   PP9_PLUS_MODEL,
   printNoFiscal as hkaNoFiscal,
   printReportX as hkaReportX,
+  printReportZ as hkaReportZ,
   probeMachine,
   recoverInvoice as hkaRecover,
   runInvoice as hkaRun,
@@ -27,6 +28,7 @@ import {
   pnpModel,
   printNoFiscal as pnpNoFiscal,
   printReportX as pnpReportX,
+  printReportZ as pnpReportZ,
   probePnp,
   recoverInvoice as pnpRecover,
   runInvoice as pnpRun,
@@ -66,6 +68,8 @@ const HKA = {
   recoverInvoice: hkaRecover,
   printNoFiscal: hkaNoFiscal,
   printReportX: hkaReportX,
+  /** 0.9.12: closes the fiscal day. Only the host's reportZ calls it. */
+  printReportZ: hkaReportZ,
   /** Reads only → { ok, identity } in the shape the settings screens show. */
   async probe(session) {
     const r = await probeMachine(session);
@@ -135,6 +139,7 @@ function pnpDriver(dialect) {
     recoverInvoice: (session, rec) => pnpRecover(session, rec, { dialect }),
     printNoFiscal: (session, lines) => pnpNoFiscal(session, lines, { dialect }),
     printReportX: (session) => pnpReportX(session, { dialect }),
+    printReportZ: (session) => pnpReportZ(session, { dialect }),
     async probe(session) {
       const r = await probePnp(session);
       if (!r.ok) return r;

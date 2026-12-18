@@ -54,8 +54,8 @@ function divRound(a, b) {
  *   acceptsReportZ?: boolean }} [opts]
  *   taxSemantics overrides what the S3 tax type means — models the spec's
  *   open question (§3.3: is type 1 "excluded" or "included"?)
- *   acceptsReportZ: I0Z stops counting as forbidden (the app's direct
- *   connection sends it; a bridge test leaves this off, so a Z that reached
+ *   acceptsReportZ: I0Z stops counting as forbidden (a test of the
+ *   Reporte Z sets it; every other test leaves it off, so a Z that reached
  *   the machine still shows in `forbidden`)
  */
 export function createHkaSimulator(opts = {}) {

@@ -2,10 +2,11 @@
 //
 // The founder's test PP9-PLUS is fiscalized with a REAL RIF, and every
 // restaurant's machine is a legal record. So the bridge can only ever build
-// the commands below; anything else — Reporte Z (I0Z), flag writes (PJ), tax
-// rates (PT/Pt), date/time (PG/PF), static header (PH), payment names (PE),
-// cash withdrawals (9…), reprints and audit reads — throws before a byte
-// leaves the process. The session re-checks every frame it writes.
+// the commands below; anything else — flag writes (PJ), tax rates (PT/Pt),
+// date/time (PG/PF), static header (PH), payment names (PE), cash
+// withdrawals (9…), reprints and audit reads — throws before a byte leaves
+// the process. The session re-checks every frame it writes. The Reporte Z
+// (I0Z) passes only when the caller asks for it by name (see assertAllowed).
 //
 //   ENQ (a raw byte, not a frame)
 //   S1 S2 S2E S21 S22 S23 S3 SV        reads
@@ -23,6 +24,7 @@
 //   7                                  cancel the open document
 //   80<attr><text>  81<attr><text>     documento no fiscal
 //   I0X                                Reporte X
+//   I0Z                                Reporte Z — only with `reportZ`
 // The NC comment command (A<text>) is left out on purpose: nothing needs it,
 // and a one-letter prefix is too wide for an allowlist.
 
@@ -68,11 +70,11 @@ export const REPORT_Z = "I0Z";
 /**
  * Throws ForbiddenCommandError unless `command` is on the allowlist.
  *
- * `opts.reportZ` lets the Reporte Z through, and nothing else. No code under
- * bridge/src passes it: the bridge has no route that closes the fiscal day.
- * The one caller is the app's direct connection (the machine on the caja
- * PC's own port, src/lib/fiscal-printer/direct/report-z.ts), from a button a
- * person confirmed.
+ * `opts.reportZ` lets the Reporte Z through, and nothing else. The one
+ * caller is printReportZ (hka-invoice.mjs), which the host runs only for a
+ * request a person confirmed in the app: /lan/v1/fiscal/report-z on the
+ * bridge (0.9.12), or the app's direct connection. A factura run can never
+ * send it.
  * @param {unknown} command
  * @param {{ reportZ?: boolean }} [opts]
  */
