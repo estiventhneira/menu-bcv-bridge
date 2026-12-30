@@ -16,18 +16,23 @@
 //   * 0.9.12: Reporte Z (reportZ) — closes the machine's fiscal day. One
 //     run per machine answers every request for it, and a request is never
 //     run twice (see reportZ)
+//   * 0.9.13: a copy of one factura (copy), from the machine's own memory —
+//     HKA machines only for now
 //   * 0.9.6: notas de crédito (creditNote) — the same job machinery, held
 //     per factura instead of per order; a printed NC releases the factura's
 //     job so the order can be invoiced again
 //   * 0.9.8: two protocols (fiscal-drivers.mjs) — HKA (ACLAS PP9-PLUS) and
 //     PNP (NetSoft RIGAZSA). Each machine keeps its `protocol`; a probe of a
 //     new port tries HKA, then PNP, with each one's line settings
+//   * a third protocol, VMAX (Elepos), written from its manual: «Probar»
+//     names the machine, but it is neither saved nor printed on until one
+//     passes the hardware checklist (needsHardwareTest, isTrialMachine)
 //
 // Plans are trusted here (index.mjs verified them). Results are signed with
 // the injected signer so the app can tell a real machine number from a
 // typed one.
 
-import { PROTOCOLS, driverFor, protocolOf } from "./fiscal-drivers.mjs";
+import { PROTOCOLS, driverFor, isTrialMachine, needsHardwareTest, protocolOf } from "./fiscal-drivers.mjs";
 import { normalizeRif } from "./hka-parse.mjs";
 
 const IDLE_CLOSE_MS = 60_000;
@@ -41,12 +46,15 @@ export const INVOICE_WAIT_MS = 25_000;
  *  the fiscal memory on an empty day. */
 export const Z_REPEAT_GUARD_MS = 2 * 60_000;
 
+/** What a locked machine answers (needsHardwareTest). */
+const MODEL_LOCKED = "Todavía no se puede usar este modelo de máquina fiscal desde aquí.";
+
 const REGISTRO_RE = /^[A-Za-z0-9]{3,16}$/;
 
 /**
  * @param {unknown} list raw `fiscal_machines` from config.json
  * @returns {Array<{ restaurant_id: string, port: string, registro: string, rif: string, model: string,
- *   protocol: "hka" | "pnp", connected_at: string | null }>}
+ *   protocol: "hka" | "pnp" | "vmax", connected_at: string | null }>}
  */
 export function parseFiscalMachines(list) {
   if (!Array.isArray(list)) return [];
@@ -75,7 +83,7 @@ function within(promise, ms) {
  * @param {{
  *   machines: ReturnType<typeof parseFiscalMachines>,
  *   saveMachines: (list: ReturnType<typeof parseFiscalMachines>) => void,
- *   openLink: (port: string, opts: { protocol: "hka" | "pnp" }) => Promise<import("./hka-session.mjs").SerialLink>,
+ *   openLink: (port: string, opts: { protocol: "hka" | "pnp" | "vmax" }) => Promise<import("./hka-session.mjs").SerialLink>,
  *   listPorts: () => Promise<Array<{ path: string, name: string, vid: string | null, pid: string | null }>>,
  *   journal: ReturnType<typeof import("./fiscal-journal.mjs").createFiscalJournal>,
  *   signResult: (bridgeTokenId: string, payload: object) => string | null,
@@ -85,7 +93,10 @@ function within(promise, ms) {
  *   invoiceWaitMs?: number,
  *   idleCloseMs?: number,
  *   recoveryIntervalMs?: number,
+ *   allowUnverified?: (port: string) => boolean,
  * }} deps
+ *   allowUnverified: may a machine whose driver no real unit has confirmed
+ *   be saved and printed on at this port? Default: never.
  *   journal.flush (optional): awaited after every save a recovery depends on.
  *   The bridge's journal fsyncs inside save and has none; a journal that
  *   persists asynchronously (the app's direct connection, IndexedDB) returns
@@ -99,6 +110,8 @@ export function createFiscalHost(deps) {
   const invoiceWaitMs = deps.invoiceWaitMs ?? INVOICE_WAIT_MS;
   const idleCloseMs = deps.idleCloseMs ?? IDLE_CLOSE_MS;
   const recoveryIntervalMs = deps.recoveryIntervalMs ?? RECOVERY_INTERVAL_MS;
+  const locked = (m) =>
+    needsHardwareTest(m.protocol, m.model) && !isTrialMachine(m.protocol, m.model, m.registro) && deps.allowUnverified?.(m.port) !== true;
   const flush = async () => {
     await journal.flush?.();
   };
@@ -355,6 +368,7 @@ export function createFiscalHost(deps) {
     }
     const m = findMachine(claims.r, plan.registro);
     if (!m) return { status: 404, body: { ok: false, error: "unknown_machine" } };
+    if (locked(m)) return { status: 409, body: { ok: false, error: "model_unverified", message: MODEL_LOCKED } };
     // Check and claim in the same tick: no await between them, so two
     // devices racing on one order (or one factura's NC) can't both get through.
     const hold = doc === "nota_credito" ? `nc:${plan.credit.document_id}` : plan.order_id;
@@ -503,10 +517,10 @@ export function createFiscalHost(deps) {
    * Probe a port (reads only) and, when asked and everything matches, save
    * it as this restaurant's machine for `registro`. The protocol is the
    * saved machine's, the one asked for, or found: HKA first (the machines
-   * already in the field), then PNP — each probe opens the port with its
-   * own line settings, and a machine of the other family stays silent.
+   * already in the field), then PNP, then VMAX — each probe opens the port with
+   * its own line settings, and a machine of another family stays silent.
    * @param {string} restaurantId
-   * @param {{ port: string, registro: string, rif: string, save: boolean, protocol?: "hka" | "pnp" }} req
+   * @param {{ port: string, registro: string, rif: string, save: boolean, protocol?: "hka" | "pnp" | "vmax" }} req
    */
   async function connect(restaurantId, req) {
     const { port, registro, rif, save, protocol } = req;
@@ -542,7 +556,9 @@ export function createFiscalHost(deps) {
 
     const identity = r.identity;
     const match = {
-      model: identity.modelSupported === true,
+      model:
+        identity.modelSupported === true ||
+        (needsHardwareTest(found, identity.model) && !locked({ protocol: found, model: identity.model, registro: identity.registro, port })),
       registro: identity.registro.toUpperCase() === String(registro ?? "").toUpperCase(),
       rif: normalizeRif(identity.rif) === normalizeRif(rif),
     };
@@ -583,6 +599,7 @@ export function createFiscalHost(deps) {
   async function safeOp(restaurantId, registro, fn) {
     const m = findMachine(restaurantId, registro);
     if (!m) return { ok: false, error: "unknown_machine" };
+    if (locked(m)) return { ok: false, error: "model_unverified", message: MODEL_LOCKED };
     const r = await withMachine(m, async (session, driver) => {
       if (pendingFor(m)) await recoverOn(session, m);
       return fn(session, driver);
@@ -651,6 +668,38 @@ export function createFiscalHost(deps) {
     return entry.run;
   }
 
+  /**
+   * 0.9.13: factura `number` printed again by the machine that issued it.
+   * It issues nothing, so nothing is journaled; the machine's own checks
+   * are in the driver's printCopy.
+   * @param {string} restaurantId
+   * @param {string} registro
+   * @param {number} number
+   * @returns {Promise<{ ok: true } | { ok: false, error: string, message?: string }>}
+   */
+  async function copy(restaurantId, registro, number) {
+    let r;
+    try {
+      r = await safeOp(restaurantId, registro, (session, driver) =>
+        driver.printCopy
+          ? driver.printCopy(session, { registro: String(registro).toUpperCase(), number })
+          : {
+              ok: false,
+              error: "copy_unsupported",
+              message: "Todavía no se puede sacar la copia de una factura en este modelo de máquina fiscal.",
+            },
+      );
+    } catch (e) {
+      r = {
+        ok: false,
+        error: "link",
+        message: `Se perdió la conexión con la máquina durante la copia (${e.message}). Revisa si salió antes de pedirla otra vez.`,
+      };
+    }
+    log(`fiscal: copia de la factura ${number} en ${String(registro).toUpperCase()} → ${r.ok ? "impresa" : `no impresa [${r.error}]`}`);
+    return r;
+  }
+
   const recoveryTimer =
     recoveryIntervalMs > 0
       ? setInterval(() => {
@@ -682,6 +731,7 @@ export function createFiscalHost(deps) {
     test: (restaurantId, registro, lines) => safeOp(restaurantId, registro, (s, d) => d.printNoFiscal(s, lines)),
     reportX: (restaurantId, registro) => safeOp(restaurantId, registro, (s, d) => d.printReportX(s)),
     reportZ,
+    copy,
     recover,
     async close() {
       if (recoveryTimer) clearInterval(recoveryTimer);

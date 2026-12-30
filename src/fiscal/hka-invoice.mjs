@@ -38,6 +38,7 @@ import {
   itemCommand,
   noFiscalCommands,
   partialPaymentCommand,
+  reprintFacturaCommand,
   widthsForFlag21,
 } from "./hka-commands.mjs";
 import { isTaxIncluded, normalizeRif, parseS1, parseS2, parseS3, parseSV } from "./hka-parse.mjs";
@@ -607,6 +608,73 @@ export async function printReportX(session) {
   const r = await session.command(REPORT_X, "print");
   if (r !== "ack") return { ok: false, error: r, message: "La máquina rechazó el Reporte X." };
   await session.waitIdle({ maxMs: 60_000, stopOnOpenDocument: false });
+  return { ok: true };
+}
+
+// ── copy of a factura (0.9.13) ──────────────────────────────────────────
+
+/** The command went out and its end is unknown: the copy may be on paper. */
+const COPY_UNCONFIRMED = "La máquina no confirmó la copia. Revisa si salió antes de pedirla otra vez.";
+
+/**
+ * Print factura `number` again from the machine's audit memory. It issues
+ * nothing. Another machine can have a factura with the same number, for
+ * another customer, so the registro is read first and must be the one asked
+ * for; a number the machine hasn't reached is refused without sending
+ * anything. The command goes out ONCE, like every command that prints.
+ *
+ * Written from the manual (spec §8): not yet run on a real machine.
+ * @param {ReturnType<typeof import("./hka-session.mjs").createHkaSession>} session
+ * @param {{ registro: string, number: number }} req
+ * @returns {Promise<{ ok: true } | { ok: false, error: string, message: string }>}
+ */
+export async function printCopy(session, { registro, number }) {
+  let command;
+  try {
+    command = reprintFacturaCommand(number);
+  } catch {
+    return { ok: false, error: "copy_number", message: "La máquina no puede copiar una factura con ese número." };
+  }
+  const st = await idleClosingNoFiscal(session, 15_000);
+  if (!st) return { ok: false, error: "no_response", message: MESSAGES.no_response };
+  if (st.docOpen !== "none") return { ok: false, error: "document_open", message: MESSAGES.document_open };
+  if (!st.ready) {
+    return { ok: false, error: st.error ?? "not_ready", message: st.message ?? "La máquina fiscal no está lista." };
+  }
+  let s1;
+  try {
+    s1 = await readS1(session);
+  } catch (e) {
+    return { ok: false, error: "no_response", message: `La máquina fiscal no respondió sus datos (${e.message}).` };
+  }
+  if (s1.registro.trim().toUpperCase() !== String(registro).trim().toUpperCase()) {
+    return { ok: false, error: "wrong_machine", message: `La máquina conectada es ${s1.registro}, no ${registro}.` };
+  }
+  if (number > s1.lastFactura) {
+    return {
+      ok: false,
+      error: "unknown_number",
+      message: `Esta máquina no tiene la factura Nº ${number}: la última que emitió es la Nº ${s1.lastFactura}.`,
+    };
+  }
+
+  const r = await session.command(command, "print", { reprint: true });
+  if (r === "nak") {
+    return {
+      ok: false,
+      error: "nak",
+      message: `La máquina rechazó la copia de la factura Nº ${number}. Puede que ya no la tenga en su memoria de auditoría.`,
+    };
+  }
+  // No answer can still mean it is printing: wait it out either way.
+  const idle = await session.waitIdle({ maxMs: 60_000, stopOnOpenDocument: false });
+  if (idle?.error && !idle.commandError) {
+    // Out of paper halfway: the person sees why, and checks what came out.
+    return { ok: false, error: idle.error, message: `${idle.message}. Revisa si la copia salió completa.` };
+  }
+  if (r !== "ack" || !idle?.ready) {
+    return { ok: false, error: r === "ack" ? "not_idle" : "timeout", message: COPY_UNCONFIRMED };
+  }
   return { ok: true };
 }
 

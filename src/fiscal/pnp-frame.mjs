@@ -46,6 +46,19 @@ export function nextSeq(seq) {
   return seq >= SEQ_MAX || seq < SEQ_MIN ? SEQ_MIN : seq + 1;
 }
 
+/**
+ * The sequence numbers a machine is greeted with, before anything says it
+ * speaks PNP. A VMAX (Elepos) frames its commands as STX | COMMAND | … | ETX
+ * with no checksum, also at 9600 8N1, so it takes our SEQ for the command:
+ * 0x5A 'Z' would close its fiscal day, 'X' print a report, 'S' open a
+ * document. These are queries it documents as valid in any state, with no
+ * input and nothing printed: '_' status, '!' firmware features, '&' fiscal
+ * data, 'J' line width, 'c' firmware version, 'e' print mechanism status.
+ * Source: Elepos «Manual de Programación, Impresora Fiscal con tecnología
+ * VMAX» v3.00 (Venezuela, 2018).
+ */
+export const GREETING_SEQS = Object.freeze([0x5f, 0x21, 0x26, 0x4a, 0x63, 0x65]);
+
 /** A random starting sequence number (a new conversation). */
 export function randomSeq() {
   return SEQ_MIN + Math.floor(Math.random() * (SEQ_MAX - SEQ_MIN + 1));

@@ -43,6 +43,11 @@ credentials** (no Supabase keys involved), writes the config itself, and
 registers the bridge to start on boot (Task Scheduler / launchd / systemd).
 Codes are single-use and expire in 15 minutes.
 
+**Which PCs can run it:** Windows 10 (1809) or later, macOS 13 or later, or
+Linux, on a processor with SSE4.2 (any Intel Core i3/i5/i7 or newer; AMD from
+2011 on). Those are the limits of Bun, the runtime inside the binary. On an
+older processor the installer says so and stops; see Troubleshooting.
+
 **One PC serving several restaurants (sucursales):** generate a code in each
 restaurant and run the same command once per code — the pairings accumulate
 onto the same bridge.
@@ -264,6 +269,7 @@ journalctl -u fujun-bridge -f   # follow logs
 
 | Symptom | Likely cause / fix |
 |---|---|
+| `error: this CPU is missing SSE4.2 support, which Bun requires.` on the first run (exit code 134; the installer stops with «Esta PC no puede abrir el print bridge») | The PC's processor has no SSE4.2: Intel older than the first Core i3/i5/i7 (Core 2 Duo/Quad, Pentium Dual-Core, early Celeron and Atom) or AMD older than Bulldozer, 2011 (Athlon II, Phenom II, Sempron, E-350). The binary is the Bun runtime plus the bridge, and Bun has no build for those processors (checked on 1.4.5: its `-baseline` download is the same file as the regular x64 one), so no release of the bridge runs there and a new pairing code changes nothing. Install the bridge on another PC on the same LAN, or use a browser transport (USB / Bluetooth), which needs no bridge. Inside a virtual machine the same message means the VM hides the host's CPU features: turn on host CPU passthrough. |
 | `No config file at …` | Config not created or wrong path. Use `$PRINT_BRIDGE_CONFIG=/path/to/config.json` to override the default location. |
 | `tracking 0 printer(s)` | No active `wifi` or `usb_bridge` printer rows in the database for this restaurant. Add one at `/<slug>/settings/printers`. |
 | `spooler 'POS-80': exit 1 — OpenPrinter('POS-80') failed: Win32 error 1801` | Printer name doesn't match what's installed on this PC. Open *Settings → Printers* and copy the name exactly (case-sensitive). |

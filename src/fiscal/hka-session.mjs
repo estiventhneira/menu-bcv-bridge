@@ -163,8 +163,8 @@ export function createHkaSession(link, opts = {}) {
      * A command that changes the machine. Sent ONCE.
      * @param {string} command
      * @param {"entry" | "print"} [kind]
-     * @param {{ reportZ?: boolean }} [allow] see assertAllowed: only
-     *   printReportZ passes it
+     * @param {{ reportZ?: boolean, reprint?: boolean }} [allow] see
+     *   assertAllowed: only printReportZ and printCopy pass one
      * @returns {Promise<"ack" | "nak" | "timeout">}
      */
     async command(command, kind = "entry", allow = {}) {

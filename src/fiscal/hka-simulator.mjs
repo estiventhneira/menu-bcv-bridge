@@ -19,6 +19,8 @@
 // d0..d4 lines, accepted only once the header AND iR*/iS* arrived (the real
 // machine won't open an NC without them); S2 field 7 reads 2; it closes on
 // S1's NC counter (field 6), and 7 prints NOTA DE CRÉDITO ANULADA.
+// 0.9.13: RF<n><n> prints factura n again (acceptsReprint); a machine in
+// training mode has no audit memory and refuses it.
 // ncReportsAsFactura makes S2 claim an open NC is a factura;
 // ncOpensAsFactura makes the machine really open a FACTURA on the NC header
 // (its d-lines go in as factura items, 7 burns a factura number) — both to
@@ -29,7 +31,7 @@ import { createFrameReader } from "./hka-reader.mjs";
 import { assertAllowed, widthsForFlag21 } from "./hka-commands.mjs";
 import { isTaxIncluded } from "./hka-parse.mjs";
 
-const PRINTING = /^(?:3|2\d{2}\d+|1\d{2}|7|81.*|I0X|I0Z)$/;
+const PRINTING = /^(?:3|2\d{2}\d+|1\d{2}|7|81.*|I0X|I0Z|RF\d+)$/;
 const RATE_INDEX = { " ": 0, "!": 1, '"': 2, "#": 3, "$": 4 };
 
 /** A fiscal document (factura or nota de crédito) is open. */
@@ -51,12 +53,13 @@ function divRound(a, b) {
  *   lastFactura?: number, lastNotaCredito?: number, lastNoFiscal?: number, zCounter?: number,
  *   printDelayMs?: number, latencyMs?: number,
  *   taxSemantics?: "excluded" | "included", ncReportsAsFactura?: boolean, ncOpensAsFactura?: boolean,
- *   acceptsReportZ?: boolean }} [opts]
+ *   acceptsReportZ?: boolean, acceptsReprint?: boolean }} [opts]
  *   taxSemantics overrides what the S3 tax type means — models the spec's
  *   open question (§3.3: is type 1 "excluded" or "included"?)
  *   acceptsReportZ: I0Z stops counting as forbidden (a test of the
  *   Reporte Z sets it; every other test leaves it off, so a Z that reached
  *   the machine still shows in `forbidden`)
+ *   acceptsReprint: the same for the copy of a factura
  */
 export function createHkaSimulator(opts = {}) {
   const flags = new Array(64).fill(0);
@@ -400,6 +403,13 @@ export function createHkaSimulator(opts = {}) {
       paper.push({ kind: "report_z", number: state.counters.z });
       return ack();
     }
+    if (/^RF\d{14}$/.test(cmd)) {
+      const number = Number(cmd.slice(2, 9));
+      if (doc || state.mode !== "fiscal" || number > state.counters.factura) return nak();
+      state.counters.dnf++;
+      paper.push({ kind: "copy", number: state.counters.dnf, factura: number });
+      return ack();
+    }
     return nak(0x5c);
   }
 
@@ -423,7 +433,7 @@ export function createHkaSimulator(opts = {}) {
       crashAfter--;
     }
     try {
-      assertAllowed(cmd, { reportZ: opts.acceptsReportZ === true });
+      assertAllowed(cmd, { reportZ: opts.acceptsReportZ === true, reprint: opts.acceptsReprint === true });
     } catch {
       forbidden.push(cmd);
       send(nak(0x5c));

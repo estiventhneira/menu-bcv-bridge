@@ -47,6 +47,8 @@
 //                                   the fiscal day. `key` names the request;
 //                                   `resume` asks for its answer again and
 //                                   never prints
+//   POST /lan/v1/fiscal/copy        { registro, number } — prints a factura
+//                                   again (0.9.13, hello lists "fiscal_copy")
 //
 // 0.9.10 — status page (panel.mjs, panel-page.mjs). Answered only to a
 // browser on the bridge PC (loopback + a local Host); every other device
@@ -379,6 +381,19 @@ export function validateFiscalReportZ(body) {
   return { ok: true, req: { registro: body.registro, key: body.key, resume: body.resume === true } };
 }
 
+/**
+ * 0.9.13: the copy of one factura, by the number the machine gave it. The
+ * driver refuses a number its machine can't take.
+ * @returns {{ ok: true, req: { registro: string, number: number } } | { ok: false, error: string }}
+ */
+export function validateFiscalCopy(body) {
+  if (!isPlainObject(body) || typeof body.registro !== "string" || !FISCAL_REGISTRO_RE.test(body.registro)) {
+    return { ok: false, error: "registro" };
+  }
+  if (!Number.isSafeInteger(body.number) || body.number < 1) return { ok: false, error: "number" };
+  return { ok: true, req: { registro: body.registro, number: body.number } };
+}
+
 function bearer(req) {
   const h = req.headers.authorization;
   if (typeof h !== "string") return null;
@@ -407,6 +422,8 @@ const ROUTES_080 = {
   "/lan/v1/fiscal/report-x": { dep: "fiscalReportX", validate: validateFiscalRegistro, field: "req" },
   // 0.9.12
   "/lan/v1/fiscal/report-z": { dep: "fiscalReportZ", validate: validateFiscalReportZ, field: "req" },
+  // 0.9.13
+  "/lan/v1/fiscal/copy": { dep: "fiscalCopy", validate: validateFiscalCopy, field: "req" },
 };
 
 /** @typedef {{ status: number, body: object }} Reply */
@@ -436,6 +453,7 @@ const ROUTES_080 = {
  *   fiscalTest?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalReportX?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   fiscalReportZ?: (claims: object, req: object) => Promise<Reply> | Reply,
+ *   fiscalCopy?: (claims: object, req: object) => Promise<Reply> | Reply,
  *   panel?: {
  *     page: () => string,
  *     status: () => object,

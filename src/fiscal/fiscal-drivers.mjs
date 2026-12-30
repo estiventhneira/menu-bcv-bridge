@@ -4,15 +4,18 @@
 //   hka  The Factory HKA family (ACLAS PP9-PLUS) — 9600 8E1
 //   pnp  The Desarrollos PNP family — 9600 8N1: the NetSoft RIGAZSA, and
 //        PNP's own machines (PF220A, PF300A, PFT88A…), a dialect of it
+//   vmax The Elepos VMAX family — 9600 8N1. Identified, but it prints no
+//        facturas until one passes the hardware checklist (needsHardwareTest)
 //
 // A saved machine carries its protocol (`fiscal_machines[].protocol`;
 // absent = "hka", every machine saved before 2026-12) and its model, which
 // picks the PNP dialect ("PNP" → pnp, else rigazsa). «Probar» on a new port
-// tries HKA first, then PNP, each with its own line settings.
+// tries HKA first, then PNP, then VMAX, each with its own line settings.
 
 import { createHkaSession } from "./hka-session.mjs";
 import {
   PP9_PLUS_MODEL,
+  printCopy as hkaCopy,
   printNoFiscal as hkaNoFiscal,
   printReportX as hkaReportX,
   printReportZ as hkaReportZ,
@@ -33,32 +36,59 @@ import {
   recoverInvoice as pnpRecover,
   runInvoice as pnpRun,
 } from "./pnp-invoice.mjs";
+import { createVmaxSession } from "./vmax-session.mjs";
+import {
+  printNoFiscal as vmaxNoFiscal,
+  printReportX as vmaxReportX,
+  printReportZ as vmaxReportZ,
+  probeVmax,
+  readRegistro as vmaxRegistro,
+  recoverInvoice as vmaxRecover,
+  runInvoice as vmaxRun,
+  VMAX_TRIAL_REGISTROS,
+  vmaxModel,
+} from "./vmax-invoice.mjs";
 
-/** @typedef {"hka" | "pnp"} FiscalProtocol */
+/** @typedef {"hka" | "pnp" | "vmax"} FiscalProtocol */
 
-export const PROTOCOLS = /** @type {const} */ (["hka", "pnp"]);
+export const PROTOCOLS = /** @type {const} */ (["hka", "pnp", "vmax"]);
 
 /** @returns {FiscalProtocol} */
 export function protocolOf(value) {
-  return value === "pnp" ? "pnp" : "hka";
+  return value === "pnp" || value === "vmax" ? value : "hka";
 }
 
 /** Serial line settings per protocol (both 9600 baud, 8 data bits, 1 stop). */
 export const LINE_SETTINGS = Object.freeze({
   hka: Object.freeze({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "even" }),
   pnp: Object.freeze({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none" }),
+  vmax: Object.freeze({ baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none" }),
 });
 
 /** "ACLAS PP9-PLUS", "NetSoft RIGAZSA", or the bare code. */
 export function modelName(protocol, model) {
   if (protocolOf(protocol) === "pnp") return pnpModel(model).name;
+  if (protocolOf(protocol) === "vmax") return vmaxModel(model).name;
   return model === PP9_PLUS_MODEL ? "ACLAS PP9-PLUS" : String(model || "desconocido");
 }
 
 /** Whether this driver prints facturas on that model. */
 export function modelSupported(protocol, model) {
   if (protocolOf(protocol) === "pnp") return pnpModel(model).supported;
+  if (protocolOf(protocol) === "vmax") return vmaxModel(model).supported;
   return model === PP9_PLUS_MODEL;
+}
+
+/** A driver written from the manual that no machine has confirmed yet: the
+ *  host saves and prints on one only where allowUnverified says so (the
+ *  simulator, a development build), or on the trial machine. */
+export function needsHardwareTest(protocol, model) {
+  return protocolOf(protocol) === "vmax" && !vmaxModel(model).supported;
+}
+
+/** The real machine that test is being run on, by its registro. */
+export function isTrialMachine(protocol, model, registro) {
+  return protocolOf(protocol) === "vmax" && model === "VMAX4" && VMAX_TRIAL_REGISTROS.has(String(registro ?? "").trim().toUpperCase());
 }
 
 const HKA = {
@@ -70,6 +100,8 @@ const HKA = {
   printReportX: hkaReportX,
   /** 0.9.12: closes the fiscal day. Only the host's reportZ calls it. */
   printReportZ: hkaReportZ,
+  /** 0.9.13: prints one factura again. The other drivers have none yet. */
+  printCopy: hkaCopy,
   /** Reads only → { ok, identity } in the shape the settings screens show. */
   async probe(session) {
     const r = await probeMachine(session);
@@ -119,6 +151,9 @@ const HKA = {
   },
   /** The registro the machine on this link says it is (port matching). */
   async registro(session) {
+    // ENQ first: it is a lone byte, while a framed S1 is «open a document»
+    // to a VMAX. Whatever doesn't answer it isn't an HKA machine.
+    if (!(await session.enq())) throw new Error("hka: la máquina no responde");
     return parseS1(await session.read("S1", { attempts: 1 })).registro.trim().toUpperCase();
   },
 };
@@ -200,12 +235,67 @@ function pnpDriver(dialect) {
 const PNP_RIGAZSA = pnpDriver("rigazsa");
 const PNP_BRAND = pnpDriver("pnp");
 
+const VMAX = {
+  protocol: "vmax",
+  createSession: createVmaxSession,
+  runInvoice: vmaxRun,
+  recoverInvoice: vmaxRecover,
+  printNoFiscal: vmaxNoFiscal,
+  printReportX: vmaxReportX,
+  /** The founder's OK: 2026-12-29. Locked with the rest of the driver. */
+  printReportZ: vmaxReportZ,
+  async probe(session) {
+    const r = await probeVmax(session);
+    if (!r.ok) return r;
+    const { general, reduced, increased } = r.info.rates;
+    const type = r.info.taxIncluded ? 1 : 2;
+    return {
+      ok: true,
+      identity: {
+        protocol: "vmax",
+        model: r.model,
+        modelName: modelName("vmax", r.model),
+        modelSupported: modelSupported("vmax", r.model),
+        firmware: r.features?.firmware ?? null,
+        country: "VE",
+        registro: r.registro,
+        rif: r.info.rif,
+        lastFactura: r.counters?.factura ?? 0,
+        lastNotaCredito: r.counters?.nota_credito ?? 0,
+        lastNoFiscal: 0,
+        zCounter: r.lastZ ?? 0,
+        fmReportCounter: 0,
+        date: r.info.date,
+        time: r.info.time,
+        mode: r.info.rif ? "fiscal" : "training",
+        ready: r.status.ready,
+        statusMessage: r.status.message,
+        flags: {},
+        rates: [general, reduced, increased].filter((bp) => bp > 0).map((bp) => ({ type, bp })),
+        igtf: null,
+      },
+    };
+  },
+  async liveStatus(session) {
+    const st = await session.status();
+    if (!st) return null;
+    return {
+      ok: st.ready,
+      sts: st,
+      error: st.ready ? null : st.error ?? (st.docOpen !== "none" ? "document_open" : "not_ready"),
+      message: st.message ?? (st.docOpen !== "none" ? "La máquina fiscal tiene un documento abierto." : null),
+    };
+  },
+  registro: vmaxRegistro,
+};
+
 /**
  * @param {unknown} protocol
  * @param {unknown} [model]  the saved machine's model: "PNP" speaks the
  *   PNP-brand dialect; anything else on the pnp protocol, the RIGAZSA's.
  */
 export function driverFor(protocol, model) {
+  if (protocolOf(protocol) === "vmax") return VMAX;
   if (protocolOf(protocol) !== "pnp") return HKA;
   return dialectOf(model) === "pnp" ? PNP_BRAND : PNP_RIGAZSA;
 }

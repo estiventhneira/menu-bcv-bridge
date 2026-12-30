@@ -1,15 +1,17 @@
-// `print-bridge fiscal-probe [PORT] [--pnp]` (bridge 0.9.0) — read a
+// `print-bridge fiscal-probe [PORT] [--pnp | --vmax]` (bridge 0.9.0) — read a
 // máquina fiscal's identity for the hardware checklist (design 2026-10-07).
 // Reads only, safe on a fiscalized unit (spec §11): HKA sends ENQ, SV, S1
 // and S3; if nothing answers (or with --pnp) the port reopens at 8N1 and
 // the PNP reads go out (status, serial + RIF, firmware, configuration, NC
-// counter) — 0.9.8, NetSoft RIGAZSA. Without a port it lists the serial
-// ports it can see.
+// counter) — 0.9.8, NetSoft RIGAZSA; then, or with --vmax, the reads of an
+// Elepos VMAX. Without a port it lists the serial ports it can see.
 
 import { createHkaSession } from "./hka-session.mjs";
 import { probeMachine } from "./hka-invoice.mjs";
 import { createPnpSession } from "./pnp-session.mjs";
 import { probePnp, pnpModel } from "./pnp-invoice.mjs";
+import { createVmaxSession } from "./vmax-session.mjs";
+import { probeVmax, vmaxModel } from "./vmax-invoice.mjs";
 import { listSerialPorts, openSerialLink } from "./serial-link.mjs";
 
 /**
@@ -21,20 +23,54 @@ export async function runFiscalProbe(args, opts = {}) {
   const out = opts.out ?? ((line) => console.log(line));
   const port = args.find((a) => !a.startsWith("-"));
   const onlyPnp = args.includes("--pnp");
+  const onlyVmax = args.includes("--vmax");
   if (!port) {
     const ports = await listSerialPorts();
     out(ports.length ? "Puertos seriales:" : "No se encontraron puertos seriales.");
     for (const p of ports) out(`  ${p.path}  ${p.name}${p.vid ? `  (USB ${p.vid}:${p.pid})` : ""}`);
-    out("Uso: print-bridge fiscal-probe <PUERTO> [--pnp]   (solo lee)");
+    out("Uso: print-bridge fiscal-probe <PUERTO> [--pnp | --vmax]   (solo lee)");
     return ports.length ? 0 : 1;
   }
 
+  if (onlyVmax) return probeVmaxPort(port, out);
   if (!onlyPnp) {
     const code = await probeHka(port, out);
     if (code !== 2) return code;
     out("Sin respuesta como HKA; probando el protocolo PNP (RIGAZSA)…");
   }
-  return probePnpPort(port, out);
+  const code = await probePnpPort(port, out);
+  if (onlyPnp || code !== 2) return code === 0 ? 0 : 1;
+  out("Sin respuesta como PNP; probando el protocolo VMAX (Elepos)…");
+  return probeVmaxPort(port, out);
+}
+
+async function probeVmaxPort(port, out) {
+  let link;
+  try {
+    link = await openSerialLink(port, { protocol: "vmax" });
+  } catch (e) {
+    out(`No se pudo abrir ${port}: ${e.message}`);
+    return 1;
+  }
+  const session = createVmaxSession(link, { log: out });
+  try {
+    const r = await probeVmax(session);
+    if (!r.ok) {
+      out(`VMAX: ${r.message}`);
+      return 1;
+    }
+    const s = r.status;
+    const { info } = r;
+    out(`Modelo: ${vmaxModel(r.model).name} [${r.model}]${r.features?.printer ? `  Impresora: ${r.features.printer}` : ""}${r.features?.firmware ? `  Firmware: ${r.features.firmware}` : ""}`);
+    out(`Registro: ${r.registro}   RIF: ${info.rif || "(sin fiscalizar)"}`);
+    out(`Estado: ${s.state}  banderas ${s.raw.map((b) => b.toString(16).padStart(2, "0")).join(" ")}${s.message ? ` (${s.message})` : ""}`);
+    out(`Última factura: ${r.counters?.factura ?? "?"}   Última NC: ${r.counters?.nota_credito ?? "?"}   Último Z: ${r.lastZ ?? "?"}`);
+    out(`Fecha/hora: ${info.date} ${info.time}`);
+    out(`Tasas: ${[info.rates.general, info.rates.reduced, info.rates.increased].map((bp) => `${bp / 100}%`).join("  ")}   IVA ${info.taxIncluded ? "incluido en" : "aparte de"} los precios   Decimales: ${info.decimals}`);
+    return 0;
+  } finally {
+    await session.close();
+  }
 }
 
 /** 0 = read, 1 = port error, 2 = no answer (try PNP). */
@@ -68,6 +104,7 @@ async function probeHka(port, out) {
   }
 }
 
+/** 0 = read, 1 = error, 2 = no answer (try VMAX). */
 async function probePnpPort(port, out) {
   let link;
   try {
@@ -81,7 +118,7 @@ async function probePnpPort(port, out) {
     const r = await probePnp(session);
     if (!r.ok) {
       out(`PNP: ${r.message}`);
-      return 1;
+      return r.error === "no_response" && !r.status ? 2 : 1;
     }
     const s = r.status;
     const m = pnpModel(r.model);

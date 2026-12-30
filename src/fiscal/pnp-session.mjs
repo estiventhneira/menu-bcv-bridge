@@ -12,11 +12,19 @@
 // answer to anything else (a late reply, the machine repeating its previous
 // answer) is dropped.
 //
+// Nobody knows what is on the port until it answers: a VMAX reads our
+// sequence number as its command (GREETING_SEQS). So a conversation opens
+// with a greeting, a status read whose number is harmless there, and nothing
+// else goes out until a valid PNP frame comes back. An exchange that times
+// out asks for a new greeting (the cable may be on another machine by now).
+// The greeting's content is never used: it can be the machine repeating an
+// old answer, if it last heard that same number.
+//
 // A link is anything with write(bytes) and onData(cb): the COM-port helper
 // (serial-link.mjs, opened at 9600 8N1 for this protocol), the browser's Web
 // Serial port, or the simulator (pnp-simulator.mjs).
 
-import { BUSY_EXTENSION_MS, buildPnpFrame, createPnpReader, nextSeq, randomSeq } from "./pnp-frame.mjs";
+import { BUSY_EXTENSION_MS, GREETING_SEQS, buildPnpFrame, createPnpReader, nextSeq, randomSeq } from "./pnp-frame.mjs";
 import { CMD, READ_COMMANDS, assertAllowed } from "./pnp-commands.mjs";
 import { parseStatusN, replyError, statusWords } from "./pnp-parse.mjs";
 
@@ -61,6 +69,10 @@ export function createPnpSession(link, opts = {}) {
   const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   let closed = false;
   let seq = opts.initialSeq ?? randomSeq();
+  /** The number of the last frame written: the next one must differ. */
+  let lastSent = -1;
+  let greeted = false;
+  let greeting = Math.floor(Math.random() * GREETING_SEQS.length);
 
   /** @type {null | { seq: number, cmd: number, done: (v: any) => void, extend: () => void }} */
   let waiter = null;
@@ -98,45 +110,61 @@ export function createPnpSession(link, opts = {}) {
   }
 
   /**
-   * Send one frame and wait for its reply.
+   * Send one frame and wait for its reply. A machine that doesn't answer the
+   * greeting gets nothing else: the exchange ends as the greeting did.
    * @returns {Promise<PnpReply | "timeout" | "bad" | "closed">}
    */
   function exchange(cmd, fields, timeoutMs) {
-    return exclusive(() => {
-      if (closed) return "closed";
-      seq = nextSeq(seq);
-      const mySeq = seq;
-      // A malformed frame is a builder bug: it rejects, nothing is written.
-      const frame = buildPnpFrame(mySeq, cmd, fields);
-      return new Promise((resolve) => {
-          reader.reset();
-          let settled = false;
-          let timer = setTimeout(() => done("timeout"), timeoutMs);
-          function done(v) {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (waiter === w) waiter = null;
-            resolve(v);
-          }
-          const w = {
-            seq: mySeq,
-            cmd,
-            done,
-            extend() {
-              if (settled) return;
-              clearTimeout(timer);
-              timer = setTimeout(() => done("timeout"), BUSY_EXTENSION_MS + Math.min(timeoutMs, 5_000));
-            },
-          };
-          waiter = w;
-          try {
-            const r = link.write(frame);
-            if (r && typeof r.then === "function") r.then(undefined, () => done("closed"));
-          } catch {
-            done("closed");
-          }
-      });
+    return exclusive(async () => {
+      if (!greeted) {
+        do greeting = (greeting + 1) % GREETING_SEQS.length;
+        while (GREETING_SEQS[greeting] === lastSent);
+        const hello = await send(GREETING_SEQS[greeting], CMD.STATUS, ["N"], t.read);
+        if (typeof hello !== "object") return hello;
+        greeted = true;
+      }
+      do seq = nextSeq(seq);
+      while (seq === lastSent);
+      const reply = await send(seq, cmd, fields, timeoutMs);
+      if (reply === "timeout") greeted = false;
+      return reply;
+    });
+  }
+
+  /** One frame out, one reply in. Only exchange() calls it. */
+  async function send(mySeq, cmd, fields, timeoutMs) {
+    if (closed) return "closed";
+    // A malformed frame is a builder bug: it rejects, nothing is written.
+    const frame = buildPnpFrame(mySeq, cmd, fields);
+    lastSent = mySeq;
+    return new Promise((resolve) => {
+      reader.reset();
+      let settled = false;
+      let timer = setTimeout(() => done("timeout"), timeoutMs);
+      function done(v) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (waiter === w) waiter = null;
+        resolve(v);
+      }
+      const w = {
+        seq: mySeq,
+        cmd,
+        done,
+        extend() {
+          if (settled) return;
+          clearTimeout(timer);
+          timer = setTimeout(() => done("timeout"), BUSY_EXTENSION_MS + Math.min(timeoutMs, 5_000));
+        },
+      };
+      waiter = w;
+      try {
+        const r = link.write(frame);
+        if (r && typeof r.then === "function") r.then(undefined, () => done("closed"));
+      } catch {
+        done("closed");
+      }
     });
   }
 
@@ -184,7 +212,7 @@ export function createPnpSession(link, opts = {}) {
 
     /** The sequence number of the last frame sent (tests, diagnostics). */
     get seq() {
-      return seq;
+      return lastSent;
     },
 
     status,

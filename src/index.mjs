@@ -92,7 +92,7 @@ import { renderPanelPage } from "./panel-page.mjs";
 import { peekFiscal, signFiscal, validateCreditPlan, validatePlan, verifyFiscal } from "./fiscal-plan.mjs";
 import { createFiscalJournal } from "./fiscal/fiscal-journal.mjs";
 import { createFiscalHost, parseFiscalMachines } from "./fiscal/fiscal-host.mjs";
-import { listSerialPorts, openSerialLink } from "./fiscal/serial-link.mjs";
+import { SIMULATOR_PORT, listSerialPorts, openSerialLink } from "./fiscal/serial-link.mjs";
 import { runFiscalProbe } from "./fiscal/probe-cli.mjs";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -254,6 +254,8 @@ if (lanStore) {
       },
       openLink: (port, o) => openSerialLink(port, { log, protocol: o?.protocol }),
       listPorts: listSerialPorts,
+      // The VMAX driver has not met a real machine yet: only the simulator.
+      allowUnverified: (port) => port === SIMULATOR_PORT,
       journal: fiscalJournal,
       // Results are signed with the pairing the plan came through, so the
       // app knows the number came from the machine (not typed).
@@ -993,7 +995,8 @@ function lanHello(claims) {
   // 0.9.6: "fiscal_nc" = this bridge prints notas de crédito;
   // "fiscal_exempt" = it prints exento lines (the propina, v 3 plans).
   // 0.9.12: "fiscal_z" = it takes the Reporte Z (/lan/v1/fiscal/report-z).
-  if (fiscalHost) features.push("fiscal", "fiscal_nc", "fiscal_exempt", "fiscal_z");
+  // 0.9.13: "fiscal_copy" = it prints a factura again (/lan/v1/fiscal/copy).
+  if (fiscalHost) features.push("fiscal", "fiscal_nc", "fiscal_exempt", "fiscal_z", "fiscal_copy");
   return {
     device_id: DEVICE_ID,
     now: new Date().toISOString(),
@@ -1308,6 +1311,15 @@ async function fiscalReportZ(claims, req) {
   return { status: 200, body: await fiscalHost.reportZ(claims.r, req.registro, { key: req.key, resume: req.resume }) };
 }
 
+/** 0.9.13: a factura printed again, for a customer who lost the paper. The
+ *  same scope as the Reporte X: whoever cobra. */
+async function fiscalCopy(claims, req) {
+  if (!fiscalHost) return NOT_FOUND;
+  if (!hasFiscalScope(claims, "fiscal_report")) return SCOPE_REFUSED;
+  log(`fiscal: copia de la factura ${req.number} en ${req.registro} (pedida por ${claims.u})`);
+  return { status: 200, body: await fiscalHost.copy(claims.r, req.registro, req.number) };
+}
+
 // ── Status page (0.9.10, panel.mjs) ──────────────────────────────────────
 
 /** What the page at http://127.0.0.1:<port>/ shows right now. */
@@ -1434,6 +1446,7 @@ async function startLanServer() {
           fiscalTest,
           fiscalReportX,
           fiscalReportZ,
+          fiscalCopy,
         }
       : {}),
     panel: {

@@ -4,9 +4,10 @@
 // restaurant's machine is a legal record. So the bridge can only ever build
 // the commands below; anything else — flag writes (PJ), tax rates (PT/Pt),
 // date/time (PG/PF), static header (PH), payment names (PE), cash
-// withdrawals (9…), reprints and audit reads — throws before a byte leaves
-// the process. The session re-checks every frame it writes. The Reporte Z
-// (I0Z) passes only when the caller asks for it by name (see assertAllowed).
+// withdrawals (9…), every other reprint and audit reads — throws before a
+// byte leaves the process. The session re-checks every frame it writes. The
+// Reporte Z (I0Z) and the copy of one factura (RF…) pass only when the
+// caller asks for them by name (see assertAllowed).
 //
 //   ENQ (a raw byte, not a frame)
 //   S1 S2 S2E S21 S22 S23 S3 SV        reads
@@ -25,6 +26,9 @@
 //   80<attr><text>  81<attr><text>     documento no fiscal
 //   I0X                                Reporte X
 //   I0Z                                Reporte Z — only with `reportZ`
+//   RF<n><n>                           0.9.13 copy of factura n, from the
+//                                      audit memory — only with `reprint`,
+//                                      and only one number (start = end)
 // The NC comment command (A<text>) is left out on purpose: nothing needs it,
 // and a one-letter prefix is too wide for an allowlist.
 
@@ -67,6 +71,26 @@ const ALLOWED = [
 /** Reporte Z: closes the fiscal day, written to fiscal memory for good. */
 export const REPORT_Z = "I0Z";
 
+/** The highest number a reprint can name: its fields are 7 digits (spec §8). */
+export const REPRINT_MAX = 9_999_999;
+
+/** RF + first + last, the same number twice: one factura, never a range. */
+const REPRINT_FACTURA = /^RF(?!0{7})([0-9]{7})\1$/;
+
+/**
+ * 0.9.13: prints factura `number` again from the machine's audit memory
+ * (spec §8, M85 p.49 Tabla 39). It issues nothing: no factura number, no
+ * change to the day's sales. The paper is a documento no fiscal, so it may
+ * advance that counter.
+ */
+export function reprintFacturaCommand(number) {
+  if (!Number.isSafeInteger(number) || number < 1 || number > REPRINT_MAX) {
+    throw new Error(`hka: número de factura fuera de rango (${number})`);
+  }
+  const n = String(number).padStart(7, "0");
+  return `RF${n}${n}`;
+}
+
 /**
  * Throws ForbiddenCommandError unless `command` is on the allowlist.
  *
@@ -75,14 +99,19 @@ export const REPORT_Z = "I0Z";
  * request a person confirmed in the app: /lan/v1/fiscal/report-z on the
  * bridge (0.9.12), or the app's direct connection. A factura run can never
  * send it.
+ *
+ * `opts.reprint` does the same for the copy of ONE factura. The one caller
+ * is printCopy (hka-invoice.mjs). A range of facturas, the last document
+ * (RU…), other documents, dates and RIFs stay refused.
  * @param {unknown} command
- * @param {{ reportZ?: boolean }} [opts]
+ * @param {{ reportZ?: boolean, reprint?: boolean }} [opts]
  */
 export function assertAllowed(command, opts = {}) {
   if (typeof command !== "string") throw new ForbiddenCommandError(command);
   if (READ_COMMANDS.has(command)) return command;
   if (ALLOWED.some((re) => re.test(command))) return command;
   if (opts.reportZ === true && command === REPORT_Z) return command;
+  if (opts.reprint === true && REPRINT_FACTURA.test(command)) return command;
   throw new ForbiddenCommandError(command);
 }
 
